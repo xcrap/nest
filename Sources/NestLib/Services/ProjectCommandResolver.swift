@@ -112,7 +112,13 @@ public enum ProjectCommandResolver {
         )
     }
 
-    private static func parseCommand(_ command: String) -> ParsedProjectCommand? {
+    /// Validate only literal environment assignments at the start of the command.
+    /// An argument containing PORT= is not an override, and shell expansions stay dynamic.
+    static func explicitPort(in command: String) -> String? {
+        parseCommand(command, assignmentsOnly: true)?.environmentAssignments["PORT"]
+    }
+
+    private static func parseCommand(_ command: String, assignmentsOnly: Bool = false) -> ParsedProjectCommand? {
         var tokens: [String] = []
         var current = ""
         var inSingleQuotes = false
@@ -184,13 +190,20 @@ public enum ProjectCommandResolver {
                 return nil
             }
 
+            if assignmentsOnly && (character == ";" || character == "&" || character == "|") { break }
             if character.unicodeScalars.allSatisfy(shellOnlyCharacters.contains) {
                 return nil
             }
 
             if character.isWhitespace {
                 if tokenStarted {
-                    tokens.append(current)
+                    if assignmentsOnly && parseEnvironmentAssignment(current) == nil {
+                        // Stop at the executable so expansions in its arguments cannot
+                        // hide a literal PORT assignment that precedes it.
+                        guard ["env", "/usr/bin/env", "export"].contains(current) else { break }
+                    } else {
+                        tokens.append(current)
+                    }
                     current.removeAll(keepingCapacity: true)
                 }
                 tokenStarted = false
@@ -219,7 +232,7 @@ public enum ProjectCommandResolver {
         }
 
         let arguments = Array(tokens.dropFirst(argumentStartIndex))
-        guard !arguments.isEmpty else { return nil }
+        guard assignmentsOnly || !arguments.isEmpty else { return nil }
 
         return ParsedProjectCommand(
             arguments: arguments,

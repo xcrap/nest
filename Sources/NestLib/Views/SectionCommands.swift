@@ -5,7 +5,16 @@ private struct SidebarSelectionKey: FocusedValueKey {
     typealias Value = Binding<SidebarItem>
 }
 
+private struct SidebarVisibilityKey: FocusedValueKey {
+    typealias Value = Binding<Bool>
+}
+
 public extension FocusedValues {
+    var nestSidebarVisible: Binding<Bool>? {
+        get { self[SidebarVisibilityKey.self] }
+        set { self[SidebarVisibilityKey.self] = newValue }
+    }
+
     /// The focused window's sidebar section, for the View menu commands.
     var sidebarSelection: Binding<SidebarItem>? {
         get { self[SidebarSelectionKey.self] }
@@ -17,14 +26,17 @@ public extension FocusedValues {
 public struct SectionCommands: Commands {
     @FocusedBinding(\.sidebarSelection) private var selection
 
+    @FocusedBinding(\.nestSidebarVisible) private var visible
+
     public init() {}
 
     public var body: some Commands {
         CommandGroup(replacing: .sidebar) {
             Button("Toggle Sidebar") {
-                NSApp.sendAction(#selector(NSSplitViewController.toggleSidebar(_:)), to: nil, from: nil)
+                visible?.toggle()
             }
             .keyboardShortcut("b", modifiers: .command)
+            .disabled(visible == nil)
 
             Divider()
 

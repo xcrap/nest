@@ -2,10 +2,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 public struct CloudflareView: View {
-    @EnvironmentObject var store: SiteStore
-    @EnvironmentObject var processController: ProcessController
-    @EnvironmentObject var documents: ConfigDocumentStore
+    @EnvironmentObject private var store: SiteStore
+    @EnvironmentObject private var processController: ProcessController
+    @EnvironmentObject private var documents: ConfigDocumentStore
 
+    @Environment(\.workspaceLayout) private var layout
     @State private var statusMessage: String?
     @State private var exportSettings = false
     @State private var importSettings = false
@@ -31,19 +32,20 @@ public struct CloudflareView: View {
     public var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(spacing: 12) {
-                    essentialsCard
-                    advancedCard
-                    validationCard
-                    serviceCard
+                VStack(alignment: .leading, spacing: layout.short ? 16 : 22) {
+                    service
+                    Color.workspaceLine.frame(height: 1)
+                    connection
+                    validation
                 }
-                .padding(16)
+                .padding(.horizontal, layout.inset)
+                .padding(.vertical, layout.short ? 16 : 24)
             }
-
-            Divider()
-
+            .scrollBounceBehavior(.basedOnSize)
             footer
         }
+        .font(.system(size: 13))
+        .background(Color.workspaceSurface)
         // Export what is saved, never a half-edited draft; the menu says so when they differ.
         .fileExporter(
             isPresented: $exportSettings,
@@ -66,225 +68,180 @@ public struct CloudflareView: View {
         }
     }
 
-    // MARK: - Footer
+    private var service: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    serviceTitle
+                    Spacer(minLength: 0)
+                    serviceActions
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 12) {
+                    serviceTitle
+                    serviceActions
+                }
+            }
+            Text("Nest compares saved routes with Cloudflare and asks you to review replacements and removals. Sync creates missing DNS records and preserves existing records and WARP settings.")
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(Color.workspaceSecondary)
+            serviceFeedback
+        }
+    }
 
-    private var footer: some View {
+    private var serviceTitle: some View {
+        HStack(spacing: 9) {
+            Text("Tunnel service")
+                .font(.system(size: 14, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            WorkspaceStatusDot(running: processController.cloudflaredRunning)
+            Text(processController.cloudflaredRunning ? "Running" : "Stopped")
+                .foregroundStyle(processController.cloudflaredRunning ? Color.workspaceGreen : .workspaceSecondary)
+        }
+        .fixedSize()
+    }
+
+    private var serviceActions: some View {
         HStack(spacing: 8) {
-            Menu {
-                Button("Import Settings...") { importSettings = true }
-                Button(hasUnsavedChanges ? "Export Saved Settings..." : "Export Settings...") {
-                    exportSettings = true
-                }
-            } label: {
-                Image(systemName: "arrow.left.arrow.right")
-                    .font(.callout)
+            Button("Preview Sync…") { processController.previewTunnels(store: store) }
+                .disabled(hasUnsavedChanges || !store.settings.cloudflareSettings.hasAPIConfiguration)
+                .help("Compare saved routes with Cloudflare. Save settings first.")
+            Button("Sync Now") {
+                guard persistSettings() else { return }
+                syncTunnelConfig()
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Transfer Settings")
-            .accessibilityLabel("Transfer Settings")
-
-            Spacer()
-
-            if hasUnsavedChanges {
-                Text("Unsaved changes").font(.caption).foregroundStyle(.orange)
-            }
-
-            Button("Auto-Detect") {
-                documents.cloudflareDraft = cloudflareSettings.mergingDetected(CloudflareSettings.detectDefaults())
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button("Save") { persistSettings() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .keyboardShortcut("s", modifiers: .command)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-    }
-
-    // MARK: - Cards
-
-    private var essentialsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Essentials")
-                .font(.callout)
-                .fontWeight(.semibold)
-
-            HStack(spacing: 12) {
-                settingField("Tunnel Name", text: draft.tunnelName)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("API Token")
-                        .font(.callout)
-                        .fontWeight(.medium)
-                        .foregroundStyle(.secondary)
-                    SecureField("Stored in Keychain", text: draft.apiToken)
-                        .textFieldStyle(.roundedBorder)
-                    Text("Stored in Keychain; excluded from exports.").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-
-            HStack(spacing: 16) {
-                readinessBadge(title: "Tunnel Service", ready: cloudflareSettings.hasLocalConfiguration)
-                readinessBadge(title: "DNS API", ready: cloudflareSettings.hasAPIConfiguration)
-                Spacer()
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-    }
-
-    private var advancedCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            DisclosureGroup(isExpanded: $showAdvancedSettings) {
-                VStack(spacing: 12) {
-                    HStack(spacing: 12) {
-                        settingField("Tunnel ID", text: draft.tunnelId)
-                        settingField("Tunnel Domain", text: draft.tunnelDomain)
-                    }
-                    HStack(spacing: 12) {
-                        settingField("Zone ID", text: draft.zoneId)
-                        settingField("Account ID", text: draft.accountId)
-                    }
-                    HStack(spacing: 12) {
-                        settingField("Credentials File", text: draft.credentialsFilePath)
-                        settingField("cloudflared Config", text: draft.configPath)
-                    }
-                }
-                .padding(.top, 8)
-            } label: {
-                Text("Advanced")
-                    .font(.callout)
-                    .fontWeight(.semibold)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-    }
-
-    private var serviceCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Tunnel Service")
-                    .font(.callout)
-                    .fontWeight(.semibold)
-                Spacer()
-                serviceStatus
-            }
-
-            HStack(spacing: 8) {
-                Button("Sync Now") {
+            .disabled(AppSettings.reviewDirectory != nil)
+            Button(processController.cloudflaredRunning ? "Stop" : "Start") {
+                // Stopping never depends on the settings form being savable.
+                if processController.cloudflaredRunning {
+                    processController.stopCloudflared()
+                } else {
                     guard persistSettings() else { return }
-                    syncTunnelConfig()
+                    processController.applyTunnels(store: store, start: true)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button(processController.cloudflaredRunning ? "Stop" : "Start") {
-                    // Stopping never depends on the settings form being savable.
-                    if processController.cloudflaredRunning {
-                        processController.stopCloudflared()
-                    } else {
-                        guard persistSettings() else { return }
-                        processController.applyTunnels(store: store, start: true)
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(processController.cloudflaredRunning ? .red : .green)
             }
+            .disabled(AppSettings.reviewDirectory != nil)
+        }
+        .buttonStyle(WorkspaceButtonStyle())
+        .disabled(processController.isServiceBusy("Cloudflared"))
+        .fixedSize()
+    }
 
-            .disabled(processController.isServiceBusy("Cloudflared"))
-
-            Text("Saved changes sync automatically: Nest applies routes, creates missing DNS records and publishes to Cloudflare when the API is configured. Nest manages this tunnel’s full route list; WARP settings and existing DNS records are preserved. Reachability and DNS recovery appear in Tunnels.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Text(processController.tunnelApplyState.label).font(.callout).textSelection(.enabled)
-
-            if let error = processController.cloudflaredError, !error.isEmpty {
-                Text(error)
-                    .font(.caption)
+    private var serviceFeedback: some View {
+        let state = processController.tunnelApplyState
+        let error = processController.cloudflaredError
+        return VStack(alignment: .leading, spacing: 8) {
+            if case .failed(let reason) = state {
+                Label(state.label, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.red)
+                if let error, !error.isEmpty, error != reason {
+                    Text(error).foregroundStyle(.red)
+                }
+            } else {
+                Text(state.label).foregroundStyle(Color.workspaceSecondary)
+                if let error, !error.isEmpty {
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                }
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+    }
+
+    private var connection: some View {
+        VStack(alignment: .leading, spacing: layout.short ? 12 : 16) {
+            HStack(spacing: 16) {
+                Text("Connection")
+                    .font(.system(size: 14, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                readiness("Tunnel setup", ready: cloudflareSettings.hasLocalConfiguration)
+                readiness("DNS API", ready: cloudflareSettings.hasAPIConfiguration)
+            }
+            CloudflareEntry(title: "Tunnel name", text: draft.tunnelName)
+            CloudflareEntry(title: "API token", text: draft.apiToken, secret: true)
+            DisclosureGroup(isExpanded: $showAdvancedSettings) {
+                VStack(spacing: 14) {
+                    CloudflareEntry(title: "Tunnel ID", text: draft.tunnelId)
+                    CloudflareEntry(title: "Tunnel domain", text: draft.tunnelDomain)
+                    CloudflareEntry(title: "Zone ID", text: draft.zoneId)
+                    CloudflareEntry(title: "Account ID", text: draft.accountId)
+                    CloudflareEntry(title: "Credentials file", text: draft.credentialsFilePath)
+                    CloudflareEntry(title: "Cloudflared config", text: draft.configPath)
+                }
+                .padding(.top, 14)
+            } label: {
+                Text("Advanced settings").fontWeight(.medium)
+            }
+        }
+    }
+
+    private func readiness(_ title: String, ready: Bool) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: ready ? "checkmark.circle" : "exclamationmark.circle")
+                .foregroundStyle(ready ? Color.workspaceGreen : .orange)
+            Text(title).foregroundStyle(Color.workspaceSecondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(ready ? "Configured" : "Incomplete")
+        .help(ready ? "Configured" : "Incomplete")
     }
 
     @ViewBuilder
-    private var validationCard: some View {
+    private var validation: some View {
         let issues = TunnelConfigRenderer(settings: cloudflareSettings)
             .validationIssues(routes: store.tunnelRoutes, sites: store.sites, projects: store.appProjects)
             + CloudflareService.identifierIssues(NestValidation.normalizedCloudflareSettings(cloudflareSettings))
         if !issues.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text("Configuration Issues")
-                        .font(.callout)
-                        .fontWeight(.semibold)
-                }
-
-                ForEach(issues, id: \.self) { issue in
-                    Text(issue)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
+                Label("Configuration issues", systemImage: "exclamationmark.triangle")
+                    .fontWeight(.semibold).foregroundStyle(.primary, .orange)
+                    .accessibilityAddTraits(.isHeader)
+                Text(issues.joined(separator: "\n"))
+                    .lineSpacing(5)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(Color.workspaceSecondary)
             }
-            .padding(16)
+            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.orange.opacity(0.06))
-                    .strokeBorder(Color.orange.opacity(0.15), lineWidth: 1)
-            )
+            .background(Color.orange.opacity(0.07), in: .rect(cornerRadius: 10))
         }
     }
 
-    // MARK: - Components
+    private var footer: some View {
+        HStack(spacing: 10) {
+            Menu {
+                Button("Import Settings…") { importSettings = true }
+                Button(hasUnsavedChanges ? "Export Saved Settings…" : "Export Settings…") {
+                    exportSettings = true
+                }
+            } label: {
+                Label("Transfer", systemImage: "arrow.left.arrow.right")
+                    .foregroundStyle(Color.workspaceSecondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Transfer Settings")
+            .accessibilityLabel("Transfer Settings")
+            Spacer(minLength: 0)
+            if hasUnsavedChanges {
+                Text("Unsaved changes").foregroundStyle(Color.workspaceSecondary)
+            }
+            Button("Auto Detect") {
+                documents.cloudflareDraft = cloudflareSettings.mergingDetected(CloudflareSettings.detectDefaults())
+            }
+            .buttonStyle(WorkspaceButtonStyle())
 
-    private var serviceStatus: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(processController.cloudflaredRunning ? Color.green : Color.secondary.opacity(0.2))
-                .frame(width: 8, height: 8)
-            Text(processController.cloudflaredRunning ? "Running" : "Stopped")
-                .font(.callout)
-                .foregroundStyle(processController.cloudflaredRunning ? .green : .secondary)
+            Button("Save") { persistSettings() }
+                .buttonStyle(WorkspaceButtonStyle(primary: true))
+                .keyboardShortcut("s", modifiers: .command)
         }
-    }
-
-    private func readinessBadge(title: String, ready: Bool) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: ready ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundStyle(ready ? .green : .orange)
-                .font(.callout)
-            Text(title)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private func settingField(_ label: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(.callout)
-                .fontWeight(.medium)
-                .foregroundStyle(.secondary)
-            TextField("", text: text)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(.callout, design: .monospaced))
-                .accessibilityLabel(label)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, layout.inset)
+        .frame(minHeight: layout.footerHeight)
+        .overlay(alignment: .top) { Color.workspaceLine.frame(height: 1) }
     }
 
     // MARK: - Actions
@@ -326,6 +283,46 @@ public struct CloudflareView: View {
             statusMessage = "Cloudflare settings imported."
         } catch {
             statusMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct CloudflareEntry: View {
+    let title: String
+    @Binding var text: String
+    var secret = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 14) {
+            Text(title)
+                .fontWeight(.medium)
+                .frame(width: 124, alignment: .leading)
+            VStack(alignment: .leading, spacing: 7) {
+                Group {
+                    if secret {
+                        SecureField("API token", text: $text)
+                    } else {
+                        TextField("", text: $text)
+                    }
+                }
+                .textFieldStyle(.plain)
+                .accessibilityLabel(title)
+                .focused($focused)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 11)
+                .frame(maxWidth: .infinity, minHeight: 35)
+                .background(Color.workspaceControl.opacity(0.65), in: .rect(cornerRadius: 9))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9)
+                        .strokeBorder(focused ? Color.workspaceAccent : .workspaceLine, lineWidth: focused ? 2 : 1)
+                }
+                if secret {
+                    Text("Stored in Keychain and excluded from exports.")
+                        .foregroundStyle(Color.workspaceSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 }

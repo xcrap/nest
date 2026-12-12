@@ -68,7 +68,7 @@ public final class ConfigDocumentStore: ObservableObject {
                 throw ConfigurationFailure("This file changed outside the editor. Copy your draft before choosing Discard & Reload.")
             }
             let result = try await operation(draft.content)
-            drafts[path] = Draft(content: draft.content, baseline: draft.content, existed: true)
+            drafts[path] = Draft(content: drafts[path]?.content ?? draft.content, baseline: draft.content, existed: true)
             statusPath = path
             message = result
         } catch { report(error: error.localizedDescription, for: path) }

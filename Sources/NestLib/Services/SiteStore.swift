@@ -65,6 +65,14 @@ public final class SiteStore: ObservableObject {
     /// Files that exist but could not be read at all. Nest never overwrites them.
     public private(set) var unreadableFiles: Set<StoreFile> = []
     private var settingsNeedSave = false
+    private let readOnly: Bool
+    @Published public private(set) var skippedRecords: [StoreFile: [Int]] = [:]
+    @Published public private(set) var storageBackups: [StoreFile: URL] = [:]
+    private var damagedData: [StoreFile: Data] = [:]
+
+    private var protectedFiles: Set<StoreFile> {
+        unreadableFiles.union(skippedRecords.keys)
+    }
 
     private let dataDirectory: URL
     private let encoder: JSONEncoder
@@ -94,6 +102,9 @@ public final class SiteStore: ObservableObject {
         if !unreadable.isEmpty {
             return "Cannot apply configuration: \(unreadable.map(\.fileName).joined(separator: ", ")) could not be read. Repair or remove the unreadable files and reopen Nest."
         }
+        if let file = StoreFile.allCases.first(where: { files.contains($0) && skippedRecords[$0] != nil }) {
+            return "Some records in \(file.fileName) could not be read. Review them in Settings → Environment → Storage before applying."
+        }
         return StoreFile.allCases.filter { files.contains($0) }.compactMap { saveErrors[$0] }.first
     }
 
@@ -112,7 +123,7 @@ public final class SiteStore: ObservableObject {
     /// Decodes every readable element and counts the rest, so one bad record cannot empty a list.
     private struct LossyArray<Element: Decodable>: Decodable {
         var elements: [Element] = []
-        var skipped = 0
+        var skipped: [Int] = []
 
         init(from decoder: Decoder) throws {
             var container = try decoder.unkeyedContainer()
@@ -121,7 +132,7 @@ public final class SiteStore: ObservableObject {
                     elements.append(element)
                 } else {
                     _ = try container.decode(SkippedValue.self)
-                    skipped += 1
+                    skipped.append(container.currentIndex) // One based position after consuming the record.
                 }
             }
         }
@@ -138,17 +149,18 @@ public final class SiteStore: ObservableObject {
 
     /// `loadsCredential: false` defers the Keychain read until `loadCredentialIfNeeded()`;
     /// nestctl uses it so commands that never need the token do not trigger Keychain prompts.
-    public convenience init(loadsCredential: Bool = true) {
+    public convenience init(loadsCredential: Bool = true, readOnly: Bool = false) {
         if let directory = AppSettings.reviewDirectory {
-            self.init(dataDirectory: URL(fileURLWithPath: directory), defaults: AppSettings(caddyConfigDirectory: directory + "/caddy"), runOneTimeMigrations: false, credentialStore: MemoryCredentialStore())
+            self.init(dataDirectory: URL(fileURLWithPath: directory), defaults: AppSettings(caddyConfigDirectory: directory + "/caddy"), runOneTimeMigrations: false, credentialStore: MemoryCredentialStore(), readOnly: readOnly)
             return
         }
-        AppSettings.prepareStorage()
+        if !readOnly { AppSettings.prepareStorage() }
         self.init(
             dataDirectory: URL(fileURLWithPath: AppSettings.nestDataDirectory),
-            defaults: AppSettings.defaultSettings(),
-            runOneTimeMigrations: loadsCredential,
-            loadsCredential: loadsCredential
+            defaults: readOnly ? AppSettings() : AppSettings.defaultSettings(),
+            runOneTimeMigrations: loadsCredential && !readOnly,
+            loadsCredential: loadsCredential && !readOnly,
+            readOnly: readOnly
         )
     }
 
@@ -158,13 +170,15 @@ public final class SiteStore: ObservableObject {
         defaults: @autoclosure () -> AppSettings = AppSettings.defaultSettings(),
         runOneTimeMigrations: Bool = true,
         credentialStore: CredentialStore? = nil,
-        loadsCredential: Bool = true
+        loadsCredential: Bool = true,
+        readOnly: Bool = false
     ) {
+        self.readOnly = readOnly
         self.credentialStore = credentialStore ?? (runOneTimeMigrations || !loadsCredential ? KeychainCredentialStore() as CredentialStore : MemoryCredentialStore())
         var initialPersistenceErrors: [String] = []
         let fm = FileManager.default
         do {
-            try fm.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+            if !readOnly { try fm.createDirectory(at: dataDirectory, withIntermediateDirectories: true) }
         } catch {
             initialPersistenceErrors.append("Cannot create Nest data directory: \(error.localizedDescription)")
         }
@@ -196,14 +210,14 @@ public final class SiteStore: ObservableObject {
                 settingsNeedSave = true
             }
         }
-        if loadsCredential {
+        if loadsCredential && !readOnly {
             loadCredentialIfNeeded()
         }
         loadSites()
         loadProjects()
         loadTunnelRoutes()
         reconcileTunnelLinks()
-        if runOneTimeMigrations {
+        if runOneTimeMigrations && !readOnly {
             runOneTimeMindMigrationIfNeeded()
         }
     }
@@ -215,7 +229,7 @@ public final class SiteStore: ObservableObject {
         guard !credentialLoaded else { return }
         credentialLoaded = true
         loadCredential()
-        if settingsNeedSave, saveErrors[.settings] == nil, credentialError == nil {
+        if !readOnly, settingsNeedSave, saveErrors[.settings] == nil, credentialError == nil {
             saveSettings()
         }
     }
@@ -277,6 +291,7 @@ public final class SiteStore: ObservableObject {
     private func loadSettings() -> Bool {
         guard let result = loadStoredObject(AppSettings.self, file: .settings) else { return false }
         settings = result.value
+        if readOnly { return true }
         // Only empty fields are detected: the required FrankenPHP binary on every launch (a cheap
         // file check), optional paths and php.ini (which launches FrankenPHP) only once.
         let current = settings.runtimePaths
@@ -309,6 +324,7 @@ public final class SiteStore: ObservableObject {
     /// Saves `candidate` and only then publishes it, so a failed save leaves memory matching disk.
     @discardableResult
     private func persistSettings(_ candidate: AppSettings) -> Bool {
+        guard !readOnly else { return false }
         let token = candidate.cloudflareSettings.apiToken
         let previousToken = loadedToken
         do {
@@ -346,6 +362,7 @@ public final class SiteStore: ObservableObject {
     private func loadCredential() {
         let legacy = settings.cloudflareSettings.apiToken
         if !legacy.isEmpty {
+            if readOnly { loadedToken = legacy; return }
             do {
                 try credentialStore.save(legacy)
                 loadedToken = legacy
@@ -400,6 +417,7 @@ public final class SiteStore: ObservableObject {
             return LoadedValue(value: envelope.payload, source: .envelope)
         } catch let envelopeError {
             if !isEnvelope(data), let legacy = try? decoder.decode(type, from: data) {
+                if readOnly { return LoadedValue(value: legacy, source: .legacy) }
                 let backupMessage = backupFile(url(for: file), suffix: "legacy")
                 recordPersistenceError("Migrated legacy \(file.label) storage to schema version \(StoreSchema.currentVersion). \(backupMessage)")
                 return LoadedValue(value: legacy, source: .legacy)
@@ -426,6 +444,7 @@ public final class SiteStore: ObservableObject {
                 return lossyLoad(partial.payload, file: file, source: .envelope)
             }
         } else if let legacy = try? decoder.decode([Element].self, from: data) {
+            if readOnly { return LoadedValue(value: legacy, source: .legacy) }
             let backupMessage = backupFile(url(for: file), suffix: "legacy")
             recordPersistenceError("Migrated legacy \(file.label) storage to schema version \(StoreSchema.currentVersion). \(backupMessage)")
             return LoadedValue(value: legacy, source: .legacy)
@@ -441,9 +460,9 @@ public final class SiteStore: ObservableObject {
     /// When no record at all could be read, the file is treated as unreadable so that no later
     /// save can replace every record with an empty or brand-new list.
     private func lossyLoad<Element>(_ partial: LossyArray<Element>, file: StoreFile, source: StoreSource) -> LoadedValue<[Element]>? {
-        guard partial.skipped > 0 else { return LoadedValue(value: partial.elements, source: source) }
+        guard !partial.skipped.isEmpty else { return LoadedValue(value: partial.elements, source: source) }
         guard !partial.elements.isEmpty else {
-            markUnreadable(file, reason: "Cannot decode any of the \(partial.skipped) \(file.label) record(s).")
+            markUnreadable(file, reason: "Cannot decode any of the \(partial.skipped.count) \(file.label) record(s).")
             return nil
         }
         reportSkippedRecords(partial.skipped, file: file)
@@ -452,23 +471,31 @@ public final class SiteStore: ObservableObject {
 
     /// Rewrites a file at load only when every record on disk survives the rewrite.
     private func shouldRewriteAtLoad<T>(_ result: LoadedValue<T>, idsChanged: Bool) -> Bool {
-        result.source == .legacy || (idsChanged && result.source != .partial)
+        !readOnly && (result.source == .legacy || (idsChanged && result.source != .partial))
     }
 
-    private func reportSkippedRecords(_ count: Int, file: StoreFile) {
-        guard count > 0 else { return }
+    private func reportSkippedRecords(_ positions: [Int], file: StoreFile) {
+        let count = positions.count
+        skippedRecords[file] = positions
+        damagedData[file] = try? Data(contentsOf: url(for: file))
         let backupMessage = backupFile(url(for: file), suffix: "invalid")
         recordPersistenceError("\(count) \(file.label) record(s) could not be read and were skipped. \(backupMessage)")
     }
 
     private func markUnreadable(_ file: StoreFile, reason: String, backup: Bool = true) {
         unreadableFiles.insert(file)
+        if backup { damagedData[file] = try? Data(contentsOf: url(for: file)) }
         let backupMessage = backup ? " " + backupFile(url(for: file), suffix: "invalid") : ""
         recordPersistenceError("\(reason)\(backupMessage) Nest will not overwrite \(file.fileName) until it is repaired or removed.")
     }
 
     @discardableResult
     private func saveEncodable<T: Codable>(_ value: T, file: StoreFile) -> Bool {
+        guard !readOnly else { return false }
+        if skippedRecords[file] != nil {
+            saveErrors[file] = "Review skipped records in \(file.fileName) under Settings → Environment → Storage before saving."
+            return false
+        }
         guard !unreadableFiles.contains(file) else {
             let message = "Cannot save \(file.label): \(file.fileName) could not be read when Nest started, so it was not overwritten. Repair or remove \(url(for: file).path) and reopen Nest."
             saveErrors[file] = message
@@ -492,21 +519,22 @@ public final class SiteStore: ObservableObject {
     /// Backs up `url` once per distinct content: a file that stays broken across launches
     /// (until it is next saved) reuses its existing backup instead of adding one per launch.
     private func backupFile(_ url: URL, suffix: String) -> String {
+        if readOnly { return "Read only inspection. No files were changed." }
+        let file = StoreFile.allCases.first { $0.fileName == url.lastPathComponent }
         let directory = url.deletingLastPathComponent()
         let prefix = "\(url.lastPathComponent).\(suffix)-"
         if let existing = existingBackup(of: url, in: directory, prefix: prefix) {
+            if let file { storageBackups[file] = existing }
             return "A backup of this version already exists at \(existing.path)."
         }
 
         let timestamp = StoreDateParser.plain.string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
-        let backupURL = directory.appendingPathComponent("\(prefix)\(timestamp)")
+        let backupURL = directory.appendingPathComponent("\(prefix)\(timestamp)-\(UUID().uuidString.prefix(8))")
 
         do {
-            if FileManager.default.fileExists(atPath: backupURL.path) {
-                try FileManager.default.removeItem(at: backupURL)
-            }
             try FileManager.default.copyItem(at: url, to: backupURL)
+            if let file { storageBackups[file] = backupURL }
             return "A backup was written to \(backupURL.path)."
         } catch {
             return "Could not back up the \(suffix) file: \(error.localizedDescription)."
@@ -523,6 +551,57 @@ public final class SiteStore: ObservableObject {
             .filter { fileSize($0) == size }
         guard !sameSize.isEmpty, let current = try? Data(contentsOf: url) else { return nil }
         return sameSize.first { (try? Data(contentsOf: $0)) == current }
+    }
+
+    /// With no replacement the user explicitly accepts the readable subset. A replacement must
+    /// be a complete, decodable list. Never replace a different file repaired outside Nest.
+    public func recoverRecords(_ file: StoreFile, from replacement: URL? = nil) throws {
+        guard !readOnly, file != .settings, let damaged = damagedData[file],
+              let backup = storageBackups[file], try Data(contentsOf: backup) == damaged else {
+            throw ConfigurationFailure("An intact backup of the original file is required for recovery.")
+        }
+        let source = try replacement.map { try Data(contentsOf: $0) }
+        func records<T: Codable>(_ existing: [T]) throws -> [T] {
+            guard let source else {
+                guard skippedRecords[file] != nil, !existing.isEmpty else {
+                    throw ConfigurationFailure("Choose a complete backup to restore.")
+                }
+                return existing
+            }
+            if let envelope = try? decoder.decode(StoreEnvelope<[T]>.self, from: source),
+               envelope.schemaVersion <= StoreSchema.currentVersion { return envelope.payload }
+            if let legacy = try? decoder.decode([T].self, from: source) { return legacy }
+            throw ConfigurationFailure("This is not a readable backup of \(file.fileName).")
+        }
+        func restore<T: Codable>(_ values: [T]) throws {
+            let bytes = try encoder.encode(StoreEnvelope(payload: values))
+            guard try Data(contentsOf: url(for: file)) == damaged else {
+                throw ConfigurationFailure("The original file has changed. Reopen Nest to use the latest version.")
+            }
+            try bytes.write(to: url(for: file), options: .atomic)
+        }
+        switch file {
+        case .sites:
+            let list = Self.deduplicatingIDs(try records(sites), id: \.id).0
+            try restore(list)
+            sites = list
+        case .projects:
+            let list = Self.deduplicatingIDs(try records(appProjects), id: \.id, key: AppProject.sanitizedID).0
+            try restore(list)
+            appProjects = list
+        case .tunnelRoutes:
+            let list = Self.deduplicatingIDs(try records(tunnelRoutes), id: \.id).0
+            try restore(list)
+            tunnelRoutes = list
+        case .settings: return
+        }
+        damagedData[file] = nil
+        storageBackups[file] = nil
+        unreadableFiles.remove(file)
+        skippedRecords[file] = nil
+        saveErrors[file] = nil
+        persistenceErrors.removeAll { $0.contains(backup.path) || $0.contains(url(for: file).path) }
+        reconcileTunnelLinks()
     }
 
     private func recordPersistenceError(_ message: String) {
@@ -592,24 +671,54 @@ public final class SiteStore: ObservableObject {
     // Every mutation saves the candidate list first and publishes it only once it is durable,
     // so a failed save leaves memory matching disk; `saveError(_:)` says why it failed.
 
+    /// Persist both sides of a relationship before observers can apply either of them.
+    /// Keep the exact original bytes so a failed route save also preserves the original timestamp.
+    private func saveWithRoutes<T: Codable>(_ values: T, file: StoreFile, routes: [TunnelRoute]) -> Bool {
+        guard routes != tunnelRoutes else { return saveEncodable(values, file: file) }
+        let original: Data?
+        do {
+            original = try Data(contentsOf: url(for: file))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            original = nil
+        } catch {
+            saveErrors[file] = "Could not read \(file.fileName) before saving. \(error.localizedDescription)"
+            return false
+        }
+        guard saveEncodable(values, file: file) else { return false }
+        guard saveEncodable(routes, file: .tunnelRoutes) else {
+            do {
+                if let original { try original.write(to: url(for: file), options: .atomic) }
+                else { try FileManager.default.removeItem(at: url(for: file)) }
+            } catch {
+                markUnreadable(file, reason: "Could not roll back \(file.fileName). \(error.localizedDescription)")
+            }
+            return false
+        }
+        tunnelRoutes = routes
+        return true
+    }
+
     @discardableResult
-    private func commitSites(_ candidate: [Site]) -> Bool {
-        guard saveEncodable(candidate, file: .sites) else { return false }
+    private func commitSites(_ candidate: [Site], routes: [TunnelRoute]? = nil) -> Bool {
+        let linked = resolvedLinks(routes ?? tunnelRoutes, sites: candidate, projects: appProjects)
+        guard saveWithRoutes(candidate, file: .sites, routes: linked) else { return false }
         sites = candidate
         return true
     }
 
     @discardableResult
-    private func commitProjects(_ candidate: [AppProject]) -> Bool {
-        guard saveEncodable(candidate, file: .projects) else { return false }
+    private func commitProjects(_ candidate: [AppProject], routes: [TunnelRoute]? = nil) -> Bool {
+        let linked = resolvedLinks(routes ?? tunnelRoutes, sites: sites, projects: candidate)
+        guard saveWithRoutes(candidate, file: .projects, routes: linked) else { return false }
         appProjects = candidate
         return true
     }
 
     @discardableResult
     private func commitTunnelRoutes(_ candidate: [TunnelRoute]) -> Bool {
-        guard saveEncodable(candidate, file: .tunnelRoutes) else { return false }
-        tunnelRoutes = candidate
+        let linked = resolvedLinks(candidate, sites: sites, projects: appProjects)
+        guard saveEncodable(linked, file: .tunnelRoutes) else { return false }
+        tunnelRoutes = linked
         return true
     }
 
@@ -621,7 +730,6 @@ public final class SiteStore: ObservableObject {
             documentRoot: NestValidation.normalizedRelativePath(documentRoot)
         )
         guard commitSites(sites + [site]) else { return site }
-        reconcileTunnelLinks()
         return site
     }
 
@@ -633,38 +741,27 @@ public final class SiteStore: ObservableObject {
         updated.updatedAt = Date()
         var candidate = sites
         candidate[index] = updated
-        // Publish the new record and retarget its tunnels only after the site is durable.
-        guard commitSites(candidate) else { return false }
-        if previousDomain != updated.domain {
-            retargetTunnelRoutes(fromSiteDomain: previousDomain, to: updated.domain)
+        guard previousDomain != updated.domain else { return commitSites(candidate) }
+        guard canChangeRouteOwners() else { return false }
+        var routes = tunnelRoutes
+        for index in routes.indices where routes[index].followsSite(previousDomain) {
+            routes[index].linkedSiteDomain = updated.domain
+            routes[index].localDomain = updated.domain
         }
-        reconcileTunnelLinks()
-        return true
+        return commitSites(candidate, routes: routes)
     }
 
-    /// Tunnel routes follow a renamed site instead of silently losing their link.
-    private func retargetTunnelRoutes(fromSiteDomain oldDomain: String, to newDomain: String) {
-        var candidate = tunnelRoutes
-        var changed = false
-        for index in candidate.indices where candidate[index].kind == .php {
-            if candidate[index].linkedSiteDomain == oldDomain {
-                candidate[index].linkedSiteDomain = newDomain
-                changed = true
-            }
-            if candidate[index].localDomain == oldDomain {
-                candidate[index].localDomain = newDomain
-                changed = true
-            }
-        }
-        if changed { commitTunnelRoutes(candidate) }
+    private func canChangeRouteOwners() -> Bool {
+        guard protectedFiles.contains(.tunnelRoutes) else { return true }
+        saveErrors[.tunnelRoutes] = "Recover tunnels.json in Settings → Environment → Storage before changing linked sites or projects."
+        return false
     }
 
-    /// Returns false, leaving the site listed, when the change could not be saved.
     @discardableResult
     public func deleteSite(id: String) -> Bool {
-        guard commitSites(sites.filter { $0.id != id }) else { return false }
-        reconcileTunnelLinks()
-        return true
+        guard let site = sites.first(where: { $0.id == id }), canChangeRouteOwners() else { return false }
+        let routes = tunnelRoutes.map { $0.followsSite(site.domain) ? $0.disconnected() : $0 }
+        return commitSites(sites.filter { $0.id != id }, routes: routes)
     }
 
     /// Returns false when the change could not be saved, or when the site cannot run: an
@@ -717,7 +814,6 @@ public final class SiteStore: ObservableObject {
         )
         // Publish the project only once it is durable; on failure `saveError(.projects)` says why.
         guard commitProjects(appProjects + [project]) else { return project }
-        reconcileTunnelLinks()
         return project
     }
 
@@ -730,16 +826,15 @@ public final class SiteStore: ObservableObject {
         var candidate = appProjects
         candidate[index] = updated
         guard commitProjects(candidate) else { return false }
-        reconcileTunnelLinks()
         return true
     }
 
     /// Returns false, leaving the project listed, when the change could not be saved.
     @discardableResult
     public func deleteProject(id: String) -> Bool {
-        guard commitProjects(appProjects.filter { $0.id != id }) else { return false }
-        reconcileTunnelLinks()
-        return true
+        guard canChangeRouteOwners() else { return false }
+        let routes = tunnelRoutes.map { $0.linkedProjectID == id ? $0.disconnected() : $0 }
+        return commitProjects(appProjects.filter { $0.id != id }, routes: routes)
     }
 
     public func project(forHostname hostname: String) -> AppProject? {
@@ -766,7 +861,6 @@ public final class SiteStore: ObservableObject {
             route.id = Self.uniqueID(base: route.id.isEmpty ? UUID().uuidString : route.id, taken: taken)
         }
         guard commitTunnelRoutes(tunnelRoutes + [route]) else { return false }
-        reconcileTunnelLinks()
         return true
     }
 
@@ -779,7 +873,6 @@ public final class SiteStore: ObservableObject {
         var candidate = tunnelRoutes
         candidate[index] = updated
         guard commitTunnelRoutes(candidate) else { return false }
-        reconcileTunnelLinks()
         return true
     }
 
@@ -797,7 +890,6 @@ public final class SiteStore: ObservableObject {
     @discardableResult
     public func replaceTunnelRoutes(_ routes: [TunnelRoute]) -> Bool {
         guard commitTunnelRoutes(Self.deduplicatingIDs(routes.map(normalizedTunnelRoute), id: \.id).0) else { return false }
-        reconcileTunnelLinks()
         return true
     }
 
@@ -867,8 +959,20 @@ public final class SiteStore: ObservableObject {
 
         let candidateProjects = Self.deduplicatingIDs(updatedProjects.map(normalizedProject), id: \.id, key: AppProject.sanitizedID).0
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        let candidateRoutes = Self.deduplicatingIDs(updatedRoutes.map(normalizedTunnelRoute), id: \.id).0
-            .sorted { $0.publicHostname.localizedCaseInsensitiveCompare($1.publicHostname) == .orderedAscending }
+        // Check the final set so a batch can swap ports. Refuse the whole import instead
+        // of retaining public routes that depended on a project we would have skipped.
+        for project in candidateProjects where !appProjects.contains(project) {
+            if let issue = ProjectPortChecker.savedIssue(port: project.port, projects: candidateProjects, editingID: project.id)
+                ?? NestValidation.commandPortIssue(project) {
+                let message = "Could not import \(project.name). \(issue) No records were changed."
+                recordPersistenceError(message)
+                return MindImportSummary(importedProjects: 0, importedRoutes: 0, warnings: payload.warnings + [message])
+            }
+        }
+        let candidateRoutes = resolvedLinks(
+            Self.deduplicatingIDs(updatedRoutes.map(normalizedTunnelRoute), id: \.id).0,
+            sites: sites, projects: candidateProjects
+        ).sorted { $0.publicHostname.localizedCaseInsensitiveCompare($1.publicHostname) == .orderedAscending }
 
         var candidateSettings = settings
         candidateSettings.cloudflareSettings = settings.cloudflareSettings
@@ -896,7 +1000,6 @@ public final class SiteStore: ObservableObject {
 
         appProjects = candidateProjects
         tunnelRoutes = candidateRoutes
-        reconcileTunnelLinks()
 
         return MindImportSummary(
             importedProjects: importedProjects,
@@ -922,7 +1025,7 @@ public final class SiteStore: ObservableObject {
 
         var errors: [ImportValidationError] = []
         var imported: [Site] = []
-        let existingDomains = Set(sites.map(\.domain))
+        let existingDomains = Set(sites.map(\.domain)).union(appProjects.compactMap(\.localDomain))
 
         for entry in entries {
             let name = entry.name
@@ -964,7 +1067,6 @@ public final class SiteStore: ObservableObject {
             guard commitSites(sites + imported) else {
                 throw ConfigurationFailure(saveError(.sites) ?? "Could not save the imported sites.")
             }
-            reconcileTunnelLinks()
         }
 
         return (imported, errors)
@@ -989,7 +1091,7 @@ public final class SiteStore: ObservableObject {
     public func importParkedFolderSites(from directory: URL) -> ParkedFolderImportSummary {
         let scan = ParkedFolderScanner.scan(
             directory: directory,
-            existingDomains: Set(sites.map(\.domain))
+            existingDomains: Set(sites.map(\.domain)).union(appProjects.compactMap(\.localDomain))
         )
         var imported = scan.candidates.map { candidate in
             Site(
@@ -1002,9 +1104,7 @@ public final class SiteStore: ObservableObject {
 
         if !imported.isEmpty {
             // Nothing is imported when the list cannot be saved; `saveError(.sites)` says why.
-            if commitSites(sites + imported) {
-                reconcileTunnelLinks()
-            } else {
+            if !commitSites(sites + imported) {
                 imported = []
             }
         }
@@ -1021,41 +1121,35 @@ public final class SiteStore: ObservableObject {
     /// An explicit link wins while its target exists; otherwise routes link by hostname only.
     /// A shared port is not evidence of identity (many dev servers default to 3000/5173).
     public func reconcileTunnelLinks() {
-        // Linking against a list that failed to load would drop every link.
-        guard !unreadableFiles.contains(.sites), !unreadableFiles.contains(.projects) else { return }
-        var updated = tunnelRoutes
-        var changed = false
+        let linked = resolvedLinks(tunnelRoutes, sites: sites, projects: appProjects)
+        guard linked != tunnelRoutes else { return }
+        if readOnly || saveEncodable(linked, file: .tunnelRoutes) { tunnelRoutes = linked }
+    }
 
-        for index in updated.indices {
-            var route = updated[index]
-
-            if route.kind == .php {
-                let matchedSite = route.linkedSiteDomain.flatMap { domain in sites.first { $0.domain == domain } }
-                    ?? sites.first { $0.domain == route.localDomain }
-                    ?? sites.first { $0.domain == "\(route.localDomain).test" }
-
-                let linkedDomain = matchedSite?.domain
-                if route.linkedSiteDomain != linkedDomain {
-                    route.linkedSiteDomain = linkedDomain
-                    changed = true
-                }
+    private func resolvedLinks(_ routes: [TunnelRoute], sites: [Site], projects: [AppProject]) -> [TunnelRoute] {
+        guard protectedFiles.isDisjoint(with: [.sites, .projects, .tunnelRoutes]) else { return routes }
+        return routes.map { original in
+            var route = original
+            if route.linkMode == .manual {
+                route.linkedSiteDomain = nil
+                route.linkedProjectID = nil
+            } else if route.kind == .php {
+                if let domain = route.linkedSiteDomain {
+                    if !sites.contains(where: { $0.domain == domain }) { return route.disconnected() }
+                } else if route.linkMode == .automatic {
+                    route.linkedSiteDomain = sites.first { $0.domain == route.localDomain }
+                        .map(\.domain) ?? sites.first { $0.domain == "\(route.localDomain).test" }?.domain
+                } else { return route.disconnected() }
             } else {
-                let matchedProject = route.linkedProjectID.flatMap { id in appProjects.first { $0.id == id } }
-                    ?? appProjects.first { $0.hostname == route.localDomain || $0.hostname == route.publicHostname }
-
-                let linkedProjectID = matchedProject?.id
-                if route.linkedProjectID != linkedProjectID {
-                    route.linkedProjectID = linkedProjectID
-                    changed = true
-                }
+                if let id = route.linkedProjectID {
+                    if !projects.contains(where: { $0.id == id }) { return route.disconnected() }
+                } else if route.linkMode == .automatic {
+                    route.linkedProjectID = projects.first {
+                        $0.hostname == route.localDomain || $0.hostname == route.publicHostname
+                    }?.id
+                } else { return route.disconnected() }
             }
-
-            updated[index] = route
-        }
-
-        if changed {
-            tunnelRoutes = updated
-            saveTunnelRoutes()
+            return route
         }
     }
 
@@ -1064,7 +1158,7 @@ public final class SiteStore: ObservableObject {
         // Its results could not all be saved (and the completion flag might never persist,
         // re-running the import over the user's edits on every launch).
         let targets: Set<StoreFile> = [.settings, .projects, .tunnelRoutes]
-        guard unreadableFiles.isDisjoint(with: targets) else { return }
+        guard protectedFiles.isDisjoint(with: targets) else { return }
         // The same applies while the Keychain token is unknown (settings cannot be saved, and a
         // token from Mind would replace the unread one) or a target file is already failing to save.
         guard credentialLoaded, credentialError == nil, targets.allSatisfy({ saveErrors[$0] == nil }) else { return }

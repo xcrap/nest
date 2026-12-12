@@ -124,7 +124,47 @@ enum ProjectLifecycleTests {
             check(inactive.state(plan).error?.contains("789") == true, "an unrelated listener survives login job removal")
         } catch { check(false, "project lifecycle fixture: \(error)") }
         stopAndStartRegressions(directory: directory, check)
+        projectPorts(check)
         return (passed, failed)
+    }
+
+    private static func projectPorts(_ check: (Bool, String) -> Void) {
+        let app = AppProject(id: "app", name: "App", hostname: "app.example.com", directory: "/tmp/app", port: 3000)
+        let spare = AppProject(id: "spare", name: "Spare", hostname: "spare.example.com", directory: "/tmp/spare", port: 3002)
+        do {
+            let clash = try ProjectPortChecker.check(port: 3000, projects: [app, spare], listeners: { ports in
+                check(ports.contains(3000) && !ports.contains(3002), "suggestion probe skips other saved ports")
+                return [3001: [1]]
+            })
+            check(clash.issue?.contains("App") == true && clash.suggestion == 3003, "skip saved and occupied alternatives")
+            let live = try ProjectPortChecker.check(port: 5173, projects: [], listeners: { _ in [5173: [205]] })
+            check(live.issue?.contains("205") == true && live.suggestion == 5174, "a foreign listener is reported with a free alternative")
+            for port in [80, 443, 8080, 8443, 2019, 3306, 5354] {
+                let reserved = try ProjectPortChecker.check(port: port, projects: [], listeners: { _ in [:] })
+                check(reserved.issue?.contains("reserved") == true && reserved.suggestion != nil, "reserve \(port) when services are down")
+            }
+            let next = try ProjectPortChecker.check(port: 8079, projects: [], listeners: { _ in [:] })
+            check(next.issue == nil && next.suggestion == 8081, "suggestions skip reserved ports")
+            let last = try ProjectPortChecker.check(port: 65535, projects: [app], listeners: { _ in [:] })
+            check(last.issue == nil && last.suggestion == 3001, "suggestions wrap after the highest valid port")
+            let listenerGroups: [Set<Int32>] = [[101], [101, 102]]
+            for pids in listenerGroups {
+                let result = try ProjectPortChecker.check(port: 3000, projects: [app], editingID: app.id,
+                    listeners: { _ in [3000: pids] }, ownsListeners: { $0 == app && $1 == [101] })
+                check((result.issue == nil) == (pids.count == 1), "only a wholly owned listener is allowed on edit")
+            }
+            let moved = try ProjectPortChecker.check(port: 3100, projects: [app], editingID: app.id,
+                listeners: { _ in [3100: [101]] }, ownsListeners: { _, _ in true })
+            check(moved.issue != nil, "the current project exception applies only to its original port")
+            let empty = try PortInspector.checkedListeningSockets(ports: [3000], capture: { _ in .init(status: 1, output: "") })
+            check(empty.isEmpty, "an empty lsof result is a free port")
+            do {
+                _ = try PortInspector.checkedListeningSockets(ports: [3000], capture: { _ in .init(status: 124, output: "") })
+                check(false, "a timed out probe must not allow saving")
+            } catch {
+                check(error.localizedDescription.contains("Try again"), "a failed port check has an actionable error")
+            }
+        } catch { check(false, "project port probe fixture: \(error)") }
     }
 
     /// Stop waits for the processes launchd ran, start fails fast on a crash, and the

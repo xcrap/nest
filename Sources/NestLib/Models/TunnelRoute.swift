@@ -7,6 +7,11 @@ public enum TunnelRouteKind: String, Codable, CaseIterable, Identifiable, Sendab
     public var id: String { rawValue }
 }
 
+/// Older records may infer links by hostname. An explicit Manual choice always wins.
+public enum TunnelLinkMode: String, Codable, Sendable {
+    case automatic, manual, linked
+}
+
 public struct TunnelRoute: Codable, Identifiable, Equatable, Sendable {
     public var id: String
     public var kind: TunnelRouteKind
@@ -17,6 +22,7 @@ public struct TunnelRoute: Codable, Identifiable, Equatable, Sendable {
     public var active: Bool
     public var linkedSiteDomain: String?
     public var linkedProjectID: String?
+    public var linkMode: TunnelLinkMode
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -30,6 +36,7 @@ public struct TunnelRoute: Codable, Identifiable, Equatable, Sendable {
         active: Bool = true,
         linkedSiteDomain: String? = nil,
         linkedProjectID: String? = nil,
+        linkMode: TunnelLinkMode = .automatic,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -42,6 +49,7 @@ public struct TunnelRoute: Codable, Identifiable, Equatable, Sendable {
         self.active = active
         self.linkedSiteDomain = linkedSiteDomain
         self.linkedProjectID = linkedProjectID
+        self.linkMode = linkMode
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -57,7 +65,7 @@ public struct TunnelRoute: Codable, Identifiable, Equatable, Sendable {
         case httpsPort
         case active
         case linkedSiteDomain
-        case linkedProjectID
+        case linkedProjectID, linkMode
         case createdAt
         case updatedAt
     }
@@ -76,6 +84,7 @@ public struct TunnelRoute: Codable, Identifiable, Equatable, Sendable {
         active = try container.decodeIfPresent(Bool.self, forKey: .active) ?? true
         linkedSiteDomain = try container.decodeIfPresent(String.self, forKey: .linkedSiteDomain)
         linkedProjectID = try container.decodeIfPresent(String.self, forKey: .linkedProjectID)
+        linkMode = try container.decodeIfPresent(TunnelLinkMode.self, forKey: .linkMode) ?? .automatic
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
@@ -91,6 +100,7 @@ public struct TunnelRoute: Codable, Identifiable, Equatable, Sendable {
         try container.encode(active, forKey: .active)
         try container.encodeIfPresent(linkedSiteDomain, forKey: .linkedSiteDomain)
         try container.encodeIfPresent(linkedProjectID, forKey: .linkedProjectID)
+        try container.encode(linkMode, forKey: .linkMode)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)
     }
@@ -102,5 +112,20 @@ public struct TunnelRoute: Codable, Identifiable, Equatable, Sendable {
 
     public static func defaultID(from hostname: String) -> String {
         hostname.lowercased().replacingOccurrences(of: "[^a-z0-9-]", with: "-", options: .regularExpression)
+    }
+}
+
+extension TunnelRoute {
+    func followsSite(_ domain: String) -> Bool {
+        kind == .php && linkMode != .manual && (linkedSiteDomain ?? localDomain) == domain
+    }
+
+    func disconnected() -> TunnelRoute {
+        var route = self
+        route.linkedProjectID = nil
+        route.linkedSiteDomain = nil
+        route.linkMode = .manual
+        route.active = false
+        return route
     }
 }

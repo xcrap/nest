@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct LogsView: View {
     @EnvironmentObject var store: SiteStore
+    @Environment(\.workspaceLayout) private var layout
     @State private var selectedLog: LogFile = .frankenphp
     @StateObject private var log = LogTailModel()
     @State private var autoRefresh = false
@@ -21,8 +22,10 @@ public struct LogsView: View {
     public var body: some View {
         VStack(spacing: 0) {
             toolbar
-            Divider()
             logContent
+                .workspaceEditor()
+                .padding(.horizontal, layout.inset)
+                .padding(.bottom, layout.inset)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task(id: currentLogPath) {
@@ -50,66 +53,30 @@ public struct LogsView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 12) {
-            Picker("Log", selection: $selectedLog) {
-                ForEach(LogFile.allCases) { file in
-                    Text(file.rawValue).tag(file)
+        VStack(alignment: .leading, spacing: 0) {
+            WorkspaceHeading(title: "Logs") {
+                Toggle("Auto refresh", isOn: $autoRefresh)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .help("Refresh every two seconds")
+                WorkspaceIconButton(title: "Refresh log", icon: "arrow.clockwise") {
+                    log.refresh()
                 }
+                .disabled(currentLogPath.isEmpty)
+                WorkspaceIconButton(title: "Clear log", icon: "trash") {
+                    confirmClear = true
+                }
+                .disabled(currentLogPath.isEmpty || AppSettings.reviewDirectory != nil)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 260)
-
-            Spacer()
-
-            if currentLogPath.isEmpty {
-                Label("No path configured", systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            } else {
-                Text(currentLogPath)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.head)
+            WorkspaceTabs(selection: $selectedLog)
+                .padding(.horizontal, layout.inset)
+            if !currentLogPath.isEmpty {
+                WorkspaceFilePath(path: currentLogPath)
+                    .padding(.horizontal, layout.inset)
+                    .padding(.top, layout.short ? 12 : 20)
             }
-
-            Toggle(isOn: $autoRefresh) {
-                Text("Auto")
-                    .font(.callout)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .help("Refresh every 2 seconds")
-            .accessibilityLabel("Auto-refresh log")
-
-            Button {
-                log.refresh()
-            } label: {
-                Label("Refresh Log", systemImage: "arrow.clockwise")
-                    .labelStyle(.iconOnly)
-                    .font(.callout)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(currentLogPath.isEmpty)
-            .help("Refresh")
-
-            Button {
-                confirmClear = true
-            } label: {
-                Label("Clear Log", systemImage: "trash")
-                    .labelStyle(.iconOnly)
-                    .font(.callout)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(currentLogPath.isEmpty)
-            .help("Clear Log")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .padding(.bottom, 14)
     }
 
     private var logContent: some View {
@@ -168,7 +135,7 @@ struct LogStatusPlaceholder: View {
         case .loading:
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .textBackgroundColor))
+                .background(Color.workspaceControl.opacity(0.35))
         case .missing:
             LogPlaceholder(
                 icon: "questionmark.folder",
@@ -194,15 +161,14 @@ struct LogPlaceholder: View {
         VStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 32, weight: .light))
-                .foregroundStyle(warning ? AnyShapeStyle(.orange) : AnyShapeStyle(.quaternary))
+                .foregroundStyle(warning ? Color.orange : .workspaceSecondary)
                 .accessibilityHidden(true)
             Text(title)
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 16, weight: .semibold))
             if let detail {
                 Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.body)
+                    .foregroundStyle(Color.workspaceSecondary)
                     .multilineTextAlignment(.center)
                     .textSelection(.enabled)
                     .frame(maxWidth: 420)
@@ -210,7 +176,7 @@ struct LogPlaceholder: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Color.workspaceControl.opacity(0.35))
         .accessibilityElement(children: .combine)
     }
 }

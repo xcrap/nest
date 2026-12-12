@@ -146,7 +146,7 @@ enum TunnelPublicationTests {
             TunnelRoute(id: "foreign", kind: .php, subdomain: "app", publicDomain: "other.org", localDomain: "d.test", originPort: 443),
             TunnelRoute(id: "off", kind: .php, subdomain: "off", publicDomain: "example.com", localDomain: "e.test", originPort: 443, active: false)
         ]
-        let ok = #"{"success":true,"errors":[],"result":{}}"#
+        let ok = #"{"success":true,"errors":[],"result":{"config":{"ingress":[]}}}"#
         let listed = #"{"success":true,"errors":[],"result":[{"id":"l","name":"listed.example.com","type":"CNAME","content":"fixture.cfargotunnel.com","proxied":true,"ttl":1}],"result_info":{"page":1,"total_pages":1}}"#
         let taken = #"{"success":true,"errors":[],"result":[{"id":"t","name":"taken.example.com","type":"A","content":"192.0.2.1","proxied":false,"ttl":1}]}"#
         TunnelDNSProtocol.configure { request in

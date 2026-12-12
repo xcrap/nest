@@ -232,7 +232,7 @@ enum ProcessControllerTests {
 
         var tunnelSettings = AppSettings()
         tunnelSettings.cloudflareSettings = CloudflareSettings(tunnelName: "t", configPath: "/tmp/c.yml", credentialsFilePath: "/tmp/c.json")
-        var route = TunnelRoute(id: "route", kind: .php, subdomain: "first", publicDomain: "example.com", localDomain: "a.test", originPort: 443, active: false)
+        let route = TunnelRoute(id: "route", kind: .php, subdomain: "first", publicDomain: "example.com", localDomain: "a.test", originPort: 443, active: false)
 
         // A route edit made while the connector stops is published after the stop, not dropped.
         do {

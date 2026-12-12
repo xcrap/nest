@@ -142,6 +142,24 @@ enum ConfigRendererTests {
             assert(withSite.contains("import php-app \"app.test\"") && withSite.contains("vite.test {"), "sites and projects render together")
         }
 
+        // An existing alias for the same server can still be rendered. Separate projects
+        // must never claim different local domains that both lead to one project's port.
+        do {
+            let one = AppProject(name: "Web", hostname: "web.example.com", directory: "/tmp/web", port: 5173, localDomain: "web.test")
+            var other = AppProject(name: "API", hostname: "api.example.com", directory: "/tmp/api", port: 5173, localDomain: "api.test")
+            let issues = renderer.validationIssues(sites: [], projects: [one, other])
+            assert(issues.contains { $0.contains("Web") && $0.contains("API") && $0.contains("5173") }, "report conflicting proxy targets")
+            other.directory = one.directory
+            assert(renderer.validationIssues(sites: [], projects: [one, other]).isEmpty, "existing aliases remain usable")
+            other.command = "npm run dev"
+            assert(!renderer.validationIssues(sites: [], projects: [one, other]).isEmpty, "different commands are separate services")
+            other.localDomain = nil
+            assert(renderer.validationIssues(sites: [], projects: [one, other]).isEmpty, "an older unrouted project does not block unrelated changes")
+            other.localDomain = "api.test"
+            other.port = 2019
+            assert(renderer.validationIssues(sites: [], projects: [other]).contains { $0.contains("Caddy admin") }, "the Caddy admin endpoint is reserved")
+        }
+
         // Test: a local domain shared with a running site or another project is reported.
         do {
             let project = AppProject(name: "Vite", hostname: "vite.example.com", directory: "/tmp/vite", port: 5173, localDomain: "app.test")

@@ -1,23 +1,24 @@
 import SwiftUI
 
 public struct RuntimePathsView: View {
-    @EnvironmentObject var store: SiteStore
-    @EnvironmentObject var documents: ConfigDocumentStore
+    @EnvironmentObject private var store: SiteStore
+    @EnvironmentObject private var documents: ConfigDocumentStore
+    @Environment(\.workspaceLayout) private var layout
     @State private var validationIssues: [String] = []
-    @State private var optionalIssues: [String] = []
-    @State private var saved = false
-    @State private var detected = false
+    @State private var feedback: String?
     @State private var detecting = false
-    @State private var validated = false
 
     public init() {}
 
-    /// Edits (and Auto-Detect results) live in the shared document store until saved, so
-    /// they survive tab switches and are covered by the quit check.
+    /// Edits and detection results survive tab switches and are covered by the quit check.
     private var paths: Binding<RuntimePaths> {
         Binding(
             get: { documents.runtimePathsDraft ?? store.settings.runtimePaths },
-            set: { documents.runtimePathsDraft = $0 }
+            set: {
+                documents.runtimePathsDraft = $0
+                validationIssues = []
+                feedback = nil
+            }
         )
     }
 
@@ -26,166 +27,125 @@ public struct RuntimePathsView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 12) {
-                    settingsCard(title: "FrankenPHP", icon: "bolt.fill", color: .purple) {
-                        VStack(spacing: 12) {
-                            pathRow("Binary", section: "FrankenPHP", path: paths.frankenphpBinary)
-                            pathRow("php.ini", section: "FrankenPHP", path: paths.phpIniPath)
-                            pathRow("Log File", section: "FrankenPHP", path: paths.frankenphpLog)
-                        }
-                    }
-
-                    settingsCard(title: "MariaDB", icon: "cylinder.fill", color: .blue) {
-                        VStack(spacing: 12) {
-                            pathRow("Server (mariadbd)", section: "MariaDB", path: paths.mariadbServer)
-                            pathRow("Client (mariadb)", section: "MariaDB", path: paths.mariadbClient)
-                            pathRow("mysqldump", section: "MariaDB", path: paths.mysqldump)
-                            pathRow("Log File", section: "MariaDB", path: paths.mariadbLog)
-                        }
-                    }
-
-                    settingsCard(title: "Cloudflared", icon: "network", color: .green) {
-                        VStack(spacing: 12) {
-                            pathRow("Binary", section: "Cloudflared", path: paths.cloudflaredBinary)
-                            pathRow("Log File", section: "Cloudflared", path: paths.cloudflaredLog)
-                        }
-                    }
-
-                    if !validationIssues.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(validationIssues, id: \.self) { issue in
-                                HStack(spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.orange)
-                                        .font(.callout)
-                                        .accessibilityHidden(true)
-                                    Text(issue)
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                }
+        let optionalIssues = paths.wrappedValue.optionalIssues()
+        ScrollViewReader { reader in
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        WorkspaceSettingsGroup("FrankenPHP") {
+                            VStack(spacing: 10) {
+                                RuntimePathRow("Binary", section: "FrankenPHP", path: paths.frankenphpBinary)
+                                RuntimePathRow("php.ini", section: "FrankenPHP", path: paths.phpIniPath)
+                                RuntimePathRow("Log file", section: "FrankenPHP", path: paths.frankenphpLog)
                             }
+                            .padding(.top, 14)
                         }
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.orange.opacity(0.06))
-                                .strokeBorder(Color.orange.opacity(0.15), lineWidth: 1)
-                        )
-                    }
 
-                    if !optionalIssues.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(optionalIssues, id: \.self) { issue in
-                                Label(issue, systemImage: "info.circle")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
+                        WorkspaceSettingsGroup("MariaDB") {
+                            VStack(spacing: 10) {
+                                RuntimePathRow("Server (mariadbd)", section: "MariaDB", path: paths.mariadbServer)
+                                RuntimePathRow("Client (mariadb)", section: "MariaDB", path: paths.mariadbClient)
+                                RuntimePathRow("mysqldump", section: "MariaDB", path: paths.mysqldump)
+                                RuntimePathRow("Log file", section: "MariaDB", path: paths.mariadbLog)
                             }
+                            .padding(.top, 14)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 4)
+
+                        WorkspaceSettingsGroup("Cloudflared") {
+                            VStack(spacing: 10) {
+                                RuntimePathRow("Binary", section: "Cloudflared", path: paths.cloudflaredBinary)
+                                RuntimePathRow("Log file", section: "Cloudflared", path: paths.cloudflaredLog)
+                            }
+                            .padding(.top, 14)
+                        }
+                        if !validationIssues.isEmpty || !optionalIssues.isEmpty {
+                            WorkspacePathIssues(required: validationIssues, optional: optionalIssues)
+                                .id("issues")
+                        }
                     }
+                    .disabled(detecting)
+                    .padding(.horizontal, layout.inset)
+                    .padding(.vertical, layout.short ? 16 : 22)
                 }
-                .padding(16)
+                .onChange(of: validationIssues) {
+                    if !validationIssues.isEmpty { reader.scrollTo("issues", anchor: .top) }
+                }
+                footer(reader: reader)
             }
+        }
+        .background(Color.workspaceSurface)
+    }
 
-            Divider()
-
+    private func footer(reader: ScrollViewProxy) -> some View {
+        HStack(spacing: 9) {
+            Group {
+                if detecting {
+                    ProgressView().controlSize(.small).accessibilityLabel("Detecting paths")
+                } else if !validationIssues.isEmpty {
+                    Button("Review issues") { reader.scrollTo("issues", anchor: .top) }
+                        .buttonStyle(.link)
+                } else if let feedback {
+                    Label(feedback, systemImage: "checkmark.circle")
+                        .foregroundStyle(Color.workspaceGreen)
+                } else if hasUnsavedChanges {
+                    Text("Unsaved changes").foregroundStyle(Color.workspaceSecondary)
+                }
+            }
+            .font(.system(size: 13))
+            Spacer(minLength: 0)
             HStack(spacing: 8) {
-                if hasUnsavedChanges {
-                    Text("Unsaved changes")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                if detected {
-                    Label("Detected", systemImage: "checkmark.circle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.green)
-                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
-                }
-                if validated {
-                    Label("Valid", systemImage: "checkmark.circle").font(.callout).foregroundStyle(.green)
-                }
-                if saved {
-                    Label("Saved", systemImage: "checkmark.circle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.green)
-                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
-                }
-
-                Spacer()
-
                 if hasUnsavedChanges {
                     Button("Revert") {
                         documents.runtimePathsDraft = nil
                         validationIssues = []
-                        validated = false
-                        optionalIssues = store.settings.runtimePaths.optionalIssues()
+                        feedback = nil
                     }
-                    .controlSize(.small)
                     .help("Discard unsaved path changes")
                 }
-
                 Button("Validate") {
-                    let current = paths.wrappedValue
-                    let issues = current.validate()
-                    withAnimation {
-                        validationIssues = issues
-                        optionalIssues = current.optionalIssues()
-                    }
-                    validated = issues.isEmpty
-                    saved = false
+                    validationIssues = paths.wrappedValue.validate()
+                    feedback = validationIssues.isEmpty ? "Valid" : nil
                 }
-                .controlSize(.small)
-
-                Button {
-                    detecting = true
-                    let draft = paths
-                    Task {
-                        // Detection launches FrankenPHP to find php.ini; keep the UI responsive.
-                        let detectedPaths = await BlockingWork.run(qos: .userInitiated) { RuntimePaths.detectDefaults() }
-                        detecting = false
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            draft.wrappedValue = detectedPaths
-                            detected = true
-                        }
-                        optionalIssues = detectedPaths.optionalIssues()
-                        try? await Task.sleep(for: .seconds(2))
-                        withAnimation { detected = false }
-                    }
-                } label: {
-                    Label("Auto-Detect", systemImage: "sparkle.magnifyingglass")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(detecting)
-
+                Button("Auto-Detect", systemImage: "sparkle.magnifyingglass", action: detect)
+                    .help("Detect paths for all services")
                 Button("Save", action: save)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(WorkspaceButtonStyle(primary: true))
                     .keyboardShortcut("s", modifiers: .command)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .buttonStyle(WorkspaceButtonStyle())
+            .fixedSize()
+            .disabled(detecting)
         }
-        .onAppear {
-            optionalIssues = paths.wrappedValue.optionalIssues()
+        .padding(.horizontal, layout.inset)
+        .padding(.vertical, 9)
+        .frame(minHeight: layout.footerHeight)
+        .overlay(alignment: .top) { Color.workspaceLine.frame(height: 1) }
+        .task(id: feedback) {
+            guard feedback != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { feedback = nil }
+        }
+    }
+
+    private func detect() {
+        detecting = true
+        let draft = paths
+        Task {
+            // Detection launches FrankenPHP to find php.ini. Do not overwrite newer edits.
+            let previous = draft.wrappedValue
+            let detectedPaths = await BlockingWork.run(qos: .userInitiated) { RuntimePaths.detectDefaults() }
+            detecting = false
+            guard draft.wrappedValue == previous else { return }
+            draft.wrappedValue = detectedPaths
+            feedback = "Detected"
         }
     }
 
     private func save() {
         let current = paths.wrappedValue
-        let issues = current.validate()
-        optionalIssues = current.optionalIssues()
-        guard issues.isEmpty else {
-            withAnimation {
-                validationIssues = issues
-                saved = false
-            }
-            return
-        }
+        validationIssues = current.validate()
+        feedback = nil
+        guard validationIssues.isEmpty else { return }
 
         // Keep the in-memory settings identical to disk if the save fails.
         let previous = store.settings.runtimePaths
@@ -193,66 +153,61 @@ public struct RuntimePathsView: View {
         guard store.saveSettings() else {
             store.settings.runtimePaths = previous
             validationIssues = [store.saveError(.settings) ?? "Could not save settings."]
-            saved = false
             return
         }
         documents.runtimePathsDraft = nil
-        withAnimation {
-            validationIssues = []
-            saved = true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            withAnimation { saved = false }
-        }
+        feedback = "Saved"
+    }
+}
+
+private struct RuntimePathRow: View {
+    @Environment(\.workspaceLayout) private var layout
+    @FocusState private var focused: Bool
+    let label: String
+    let section: String
+    @Binding var path: String
+
+    init(_ label: String, section: String, path: Binding<String>) {
+        self.label = label
+        self.section = section
+        self._path = path
     }
 
-    // MARK: - Components
-
-    private func settingsCard(title: String, icon: String, color: Color, @ViewBuilder content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.callout)
-                    .foregroundStyle(color)
-                    .frame(width: 20, height: 20)
-                    .background(color.opacity(0.1), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.callout)
-                    .fontWeight(.semibold)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            content()
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-    }
-
-    private func pathRow(_ label: String, section: String, path: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    var body: some View {
+        HStack(spacing: 10) {
             Text(label)
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: layout.compact ? 119 : 146, alignment: .leading)
                 .accessibilityHidden(true)
-            HStack(spacing: 8) {
-                TextField("\(section) \(label) path", text: path)
+            HStack(spacing: 6) {
+                TextField("\(section) \(label) path", text: $path, prompt: Text("Choose a file"))
                     .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.callout, design: .monospaced))
-                Button("Browse...") {
-                    let panel = NSOpenPanel()
-                    panel.canChooseDirectories = false
-                    panel.canChooseFiles = true
-                    panel.allowsMultipleSelection = false
-                    panel.message = "Choose the \(section) \(label)"
-                    if panel.runModal() == .OK, let url = panel.url {
-                        path.wrappedValue = url.path
-                    }
-                }
-                .controlSize(.small)
-                .accessibilityLabel("Browse for \(section) \(label)")
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13, design: .monospaced))
+                    .focused($focused)
+                    .help(path)
+                WorkspaceIconButton(title: "Browse for \(section) \(label)", icon: "folder", action: browse)
             }
+            .padding(.leading, 11)
+            .padding(.trailing, 4)
+            .frame(height: 36)
+            .background(Color.workspaceControl.opacity(0.65), in: .rect(cornerRadius: 9))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(focused ? Color.workspaceAccent : .workspaceLine, lineWidth: focused ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func browse() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose the \(section) \(label)"
+        if panel.runModal() == .OK, let url = panel.url {
+            path = url.path
         }
     }
 }

@@ -70,11 +70,18 @@ public enum NestValidation {
         issues.append(contentsOf: portIssues(project.port, field: "Project port"))
         issues.append(contentsOf: localDomainIssues(project))
 
+        if let issue = commandPortIssue(project) { issues.append(issue) }
+
         if containsControlCharacters(project.command) {
             issues.append("Project command cannot contain control characters.")
         }
 
         return issues
+    }
+
+    static func commandPortIssue(_ project: AppProject) -> String? {
+        guard let value = ProjectCommandResolver.explicitPort(in: project.command), Int(value) != project.port else { return nil }
+        return "The command sets a different PORT. Remove the assignment or set it to \(project.port)."
     }
 
     /// A project's local domain becomes a Caddy site address, so it must be a `.test` domain

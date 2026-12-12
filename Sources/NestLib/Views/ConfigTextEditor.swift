@@ -16,8 +16,8 @@ struct ConfigTextEditor: NSViewRepresentable {
         let scrollView = NSTextView.scrollableTextView()
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = .textBackgroundColor
+        scrollView.drawsBackground = false
+        scrollView.backgroundColor = .clear
         guard let textView = scrollView.documentView as? NSTextView else { return scrollView }
 
         textView.isRichText = false
@@ -43,9 +43,9 @@ struct ConfigTextEditor: NSViewRepresentable {
         textView.font = font
         textView.typingAttributes = [.font: font, .foregroundColor: NSColor.textColor]
         textView.textColor = .textColor
-        textView.drawsBackground = true
-        textView.backgroundColor = .textBackgroundColor
-        textView.textContainerInset = NSSize(width: 6, height: 8)
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.textContainerInset = NSSize(width: 12, height: 12)
 
         textView.string = text
         textView.delegate = context.coordinator

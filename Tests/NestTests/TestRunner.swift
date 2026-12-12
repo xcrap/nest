@@ -31,6 +31,7 @@ struct TestRunner {
         run("ParkedFolderScanner", ParkedFolderScannerTests.runAll)
         run("ConfigRenderer", ConfigRendererTests.runAll)
         run("SiteStorePersistence", SiteStorePersistenceTests.runAll)
+        run("Route Explanation", RouteExplanationTests.runAll)
         run("LogTailReader", LogTailReaderTests.runAll)
         run("TunnelConfigRenderer", TunnelConfigRendererTests.runAll)
         run("MindImportService", MindImportServiceTests.runAll)
@@ -42,6 +43,12 @@ struct TestRunner {
         totalPassed += reliability.passed
         totalFailed += reliability.failed
         print("  \(reliability.passed) passed, \(reliability.failed) failed\n")
+
+        print("Suite: Tunnel Sync Preview")
+        let preview = await TunnelSyncPreviewTests.runAll()
+        totalPassed += preview.passed
+        totalFailed += preview.failed
+        print("  \(preview.passed) passed, \(preview.failed) failed\n")
 
         print("Suite: Tunnel Publication")
         let tunnels = await TunnelPublicationTests.runAll()

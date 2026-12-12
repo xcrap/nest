@@ -36,95 +36,59 @@ public struct SiteFormSheet: View {
         self.initialFolder = folder
     }
 
+    @FocusState private var focusedField: Field?
+    private enum Field: Hashable { case name, domain, rootPath }
+
     public var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isEditing ? "Edit Site" : "New Site")
-                        .font(.headline)
-                    Text(isEditing ? "Update site configuration." : "Add a new local development site.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+        WorkspaceForm(
+            title: isEditing ? "Edit Site" : "New Site",
+            icon: "globe",
+            detail: isEditing ? "Changes to an enabled site apply to Caddy when you save." : "Choose the folder and local address for this PHP site.",
+            actionTitle: isEditing ? "Save Changes" : "Add Site",
+            canSave: !name.isEmpty && !domain.isEmpty && !rootPath.isEmpty,
+            error: errorMessage,
+            cancel: { dismiss() },
+            save: save
+        ) {
+            WorkspaceFormField(title: "Name") {
+                WorkspaceFormInput(title: "Name", text: $name, prompt: "My Project", focus: $focusedField, field: .name)
             }
-            .padding(20)
 
-            Divider()
-
-            // Form
-            VStack(spacing: 16) {
-                field("Name", prompt: "My Project") {
-                    TextField("Name", text: $name, prompt: Text("My Project"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                field("Domain", prompt: "mysite.test") {
-                    HStack(spacing: 0) {
-                        TextField("Domain", text: $domain, prompt: Text("mysite"))
-                            .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
-                            .accessibilityHint("The .test suffix is added automatically.")
-                        Text(".test")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 6)
-                            .accessibilityHidden(true)
-                    }
-                }
-
-                field("Root Path", prompt: "/Users/...") {
-                    HStack(spacing: 8) {
-                        TextField("Root path", text: $rootPath, prompt: Text("/path/to/project"))
-                            .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
-                        Button("Browse...") { pickDirectory() }
-                            .controlSize(.small)
-                            .accessibilityLabel("Browse for the site folder")
-                    }
-                }
-
-                field("Document Root", prompt: "") {
-                    Picker("Document root", selection: $documentRoot) {
-                        Text("public/").tag("public")
-                        Text(". (project root)").tag(".")
-                        Text("web/").tag("web")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                }
-
-                if let error = errorMessage {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                            .font(.callout)
-                        Text(error)
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                        Spacer()
+            WorkspaceFormField(title: "Domain") {
+                WorkspaceFormInput(title: "Domain", text: $domain, prompt: "mysite", focus: $focusedField,
+                                   field: .domain, suffix: ".test")
+                    .accessibilityHint("The .test suffix is added automatically.")
+                if case .edit(let site) = mode,
+                   NestValidation.normalizedDomain(domain, defaultTLD: "test") != site.domain {
+                    let names = store.tunnelRoutes.filter { $0.followsSite(site.domain) }.map(\.publicHostname)
+                    if !names.isEmpty {
+                        Text("These routes will follow the new domain. \(names.joined(separator: ", "))")
+                            .font(.callout).foregroundStyle(Color.workspaceSecondary).textSelection(.enabled)
                     }
                 }
             }
-            .padding(20)
 
-            Divider()
-
-            // Actions
-            HStack {
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(isEditing ? "Save Changes" : "Add Site") { save() }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(name.isEmpty || domain.isEmpty || rootPath.isEmpty)
+            WorkspaceFormField(title: "Root Path") {
+                HStack(spacing: 10) {
+                    WorkspaceFormInput(title: "Root path", text: $rootPath, prompt: "/path/to/project",
+                                       focus: $focusedField, field: .rootPath)
+                    Button("Browse…", systemImage: "folder", action: pickDirectory)
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .accessibilityLabel("Browse for the site folder")
+                }
             }
-            .padding(20)
+
+            WorkspaceFormField(title: "Document Root") {
+                Picker("Document root", selection: $documentRoot) {
+                    Text("public/").tag("public")
+                    Text("Project root").tag(".")
+                    Text("web/").tag("web")
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.large)
+            }
         }
-        .frame(width: 480)
         .onAppear {
             if case .edit(let site) = mode {
                 name = site.name
@@ -134,17 +98,7 @@ public struct SiteFormSheet: View {
             } else if let initialFolder {
                 applyFolder(initialFolder)
             }
-        }
-    }
-
-    private func field(_ label: String, prompt: String, @ViewBuilder content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label)
-                .font(.callout)
-                .fontWeight(.medium)
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            content()
+            focusedField = .name
         }
     }
 
@@ -206,15 +160,21 @@ public struct SiteFormSheet: View {
 
         switch mode {
         case .add:
-            let _ = store.addSite(name: name, domain: normalizedDomain, rootPath: rootPath, documentRoot: documentRoot)
+            let added = store.addSite(name: name, domain: normalizedDomain, rootPath: rootPath, documentRoot: documentRoot)
+            guard store.sites.contains(where: { $0.id == added.id }) else {
+                errorMessage = store.saveError(.sites) ?? store.saveError(.tunnelRoutes) ?? "The site could not be saved."
+                return
+            }
         case .edit(var site):
             site.name = name
             site.domain = normalizedDomain
             site.rootPath = rootPath
             site.documentRoot = documentRoot
-            store.updateSite(site)
+            guard store.updateSite(site) else {
+                errorMessage = store.saveError(.sites) ?? store.saveError(.tunnelRoutes) ?? "The site could not be saved."
+                return
+            }
         }
-        if let error = store.saveError(.sites) { errorMessage = error; return }
         dismiss()
     }
 

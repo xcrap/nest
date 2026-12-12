@@ -39,152 +39,127 @@ public struct TunnelFormSheet: View {
         return false
     }
 
-    public var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            form
-            Divider()
-            footer
+    @FocusState private var focusedField: Field?
+    private enum Field: Hashable { case subdomain, publicDomain, localDomain, originPort }
+
+    private var canSave: Bool {
+        !subdomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !publicDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !localDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var syncDetail: String {
+        if store.settings.cloudflareSettings.hasAPIConfiguration {
+            return "Saving syncs active routes and DNS with Cloudflare. You can review replacements before publishing."
         }
-        .frame(width: 520)
-        .onAppear(perform: populate)
+        return "Saving applies routes to the local connector. Connect Cloudflare to sync DNS and publish changes."
+    }
+
+    public var body: some View {
+        WorkspaceForm(
+            title: isEditing ? "Edit Tunnel Route" : "New Tunnel Route",
+            icon: "network",
+            detail: syncDetail,
+            actionTitle: isEditing ? "Save Changes" : "Add Route",
+            canSave: canSave,
+            error: errorMessage,
+            cancel: { dismiss() },
+            save: save
+        ) {
+            HStack(alignment: .bottom, spacing: 24) {
+                WorkspaceFormField(title: "Route Type") {
+                    Picker("Route type", selection: Binding(get: { kind }, set: changeKind)) {
+                        ForEach(TunnelRouteKind.allCases) { item in
+                            Text(item == .php ? "PHP" : "App").tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.large)
+                    .labelsHidden()
+                }
+                Toggle("Active", isOn: $active)
+                    .toggleStyle(.switch)
+                    .fixedSize()
+                    .padding(.bottom, 4)
+            }
+
+            HStack(spacing: 16) {
+                WorkspaceFormField(title: "Subdomain") {
+                    WorkspaceFormInput(title: "Subdomain", text: $subdomain, prompt: "app",
+                                       focus: $focusedField, field: .subdomain)
+                }
+                .frame(width: 174)
+                WorkspaceFormField(title: "Public Domain") {
+                    WorkspaceFormInput(title: "Public domain", text: $publicDomain, prompt: zoneName ?? "example.com",
+                                       focus: $focusedField, field: .publicDomain)
+                }
+            }
+
+            if let zoneIssue = currentZoneIssue, zoneIssue != errorMessage {
+                WorkspaceFormNotice(message: zoneIssue)
+            }
+
+            linkedOrigin
+
+            HStack(spacing: 16) {
+                let hostTitle = kind == .php ? "Local Domain" : "Host Header"
+                let portTitle = kind == .php ? "HTTPS Port" : "Port"
+                WorkspaceFormField(title: hostTitle) {
+                    WorkspaceFormInput(title: hostTitle, text: $localDomain, prompt: kind == .php ? "mysite.test" : "app.example.com",
+                                       focus: $focusedField, field: .localDomain)
+                        .disabled(!linkedSiteDomain.isEmpty || !linkedProjectID.isEmpty)
+                }
+
+                WorkspaceFormField(title: portTitle) {
+                    WorkspaceFormInput(title: portTitle, text: $originPort, prompt: kind == .php ? "443" : "3999",
+                                       focus: $focusedField, field: .originPort)
+                        .disabled(!linkedProjectID.isEmpty)
+                }
+                .frame(width: 120)
+            }
+        }
+        .onAppear {
+            populate()
+            focusedField = .subdomain
+        }
         .task { await loadZoneName() }
     }
 
-    private var header: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(isEditing ? "Edit Tunnel Route" : "New Tunnel Route")
-                    .font(.headline)
-                Text("Saving applies routes automatically. With Cloudflare connected, Nest also sets up DNS, publishes and checks the public address.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-        }
-        .padding(20)
-    }
-
-    private var form: some View {
-        VStack(spacing: 16) {
-            field("Route Type") {
-                Picker("", selection: Binding(get: { kind }, set: { changeKind(to: $0) })) {
-                    ForEach(TunnelRouteKind.allCases) { item in
-                        Text(item.rawValue.uppercased()).tag(item)
+    @ViewBuilder private var linkedOrigin: some View {
+        if kind == .php {
+            WorkspaceFormField(title: "Linked Site") {
+                Picker("Linked Site", selection: $linkedSiteDomain) {
+                    Text("Manual").tag("")
+                    ForEach(store.sites.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) { site in
+                        Text(site.domain).tag(site.domain)
                     }
                 }
-                .pickerStyle(.segmented)
                 .labelsHidden()
-            }
-
-            HStack(spacing: 12) {
-                field("Subdomain") {
-                    TextField("app", text: $subdomain)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                field("Public Domain") {
-                    TextField(zoneName ?? "example.com", text: $publicDomain)
-                        .textFieldStyle(.roundedBorder)
-                }
-            }
-
-            if let zoneIssue = currentZoneIssue {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(zoneIssue)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-            }
-
-            if kind == .php {
-                field("Linked Site") {
-                    Picker("Linked Site", selection: $linkedSiteDomain) {
-                        Text("Manual").tag("")
-                        ForEach(store.sites.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) { site in
-                            Text(site.domain).tag(site.domain)
-                        }
-                    }
-                    .onChange(of: linkedSiteDomain) {
-                        if let site = store.sites.first(where: { $0.domain == linkedSiteDomain }) {
-                            localDomain = site.domain
-                        }
-                    }
-                }
-            } else {
-                field("Linked Project") {
-                    Picker("Linked Project", selection: $linkedProjectID) {
-                        Text("Manual").tag("")
-                        ForEach(store.appProjects.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) { project in
-                            Text(project.name).tag(project.id)
-                        }
-                    }
-                    .onChange(of: linkedProjectID) {
-                        if let project = store.appProjects.first(where: { $0.id == linkedProjectID }) {
-                            localDomain = project.hostname
-                            originPort = "\(project.port)"
-                        }
+                .controlSize(.large)
+                .onChange(of: linkedSiteDomain) {
+                    if let site = store.sites.first(where: { $0.domain == linkedSiteDomain }) {
+                        localDomain = site.domain
                     }
                 }
             }
-
-            HStack(spacing: 12) {
-                field(kind == .php ? "Local Domain" : "Host Header") {
-                    TextField(kind == .php ? "mysite.test" : "app.example.com", text: $localDomain)
-                        .textFieldStyle(.roundedBorder)
+        } else {
+            WorkspaceFormField(title: "Linked Project") {
+                Picker("Linked Project", selection: $linkedProjectID) {
+                    Text("Manual").tag("")
+                    ForEach(store.appProjects.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) { project in
+                        Text(project.name).tag(project.id)
+                    }
                 }
-
-                field(kind == .php ? "HTTPS Port" : "Port") {
-                    TextField(kind == .php ? "443" : "3999", text: $originPort)
-                        .textFieldStyle(.roundedBorder)
-                }
-            }
-
-            Toggle("Active", isOn: $active)
-                .toggleStyle(.switch)
-
-            if let errorMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(errorMessage)
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                    Spacer()
+                .labelsHidden()
+                .controlSize(.large)
+                .onChange(of: linkedProjectID) {
+                    if let project = store.appProjects.first(where: { $0.id == linkedProjectID }) {
+                        localDomain = project.hostname
+                        originPort = "\(project.port)"
+                    }
                 }
             }
         }
-        .padding(20)
-    }
-
-    private var footer: some View {
-        HStack {
-            Button("Cancel") { dismiss() }
-                .keyboardShortcut(.cancelAction)
-            Spacer()
-            Button(isEditing ? "Save Changes" : "Add Route") { save() }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(subdomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || publicDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || localDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-        .padding(20)
-    }
-
-    private func field(_ label: String, @ViewBuilder content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(.callout)
-                .fontWeight(.medium)
-                .foregroundStyle(.secondary)
-            content()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var candidateHostname: String {
@@ -203,7 +178,7 @@ public struct TunnelFormSheet: View {
     /// the form shows no zone warning (publishing then skips the zone check too).
     private func loadZoneName() async {
         let settings = store.settings.cloudflareSettings
-        guard settings.hasAPIConfiguration else { return }
+        guard AppSettings.reviewDirectory == nil, settings.hasAPIConfiguration else { return }
         if let cached = CloudflareService.cachedZoneName(zoneId: settings.zoneId) {
             applyZoneName(cached)
             return
@@ -239,8 +214,9 @@ public struct TunnelFormSheet: View {
             kind = route.kind
             subdomain = route.subdomain
             publicDomain = route.publicDomain
-            localDomain = route.localDomain
-            originPort = "\(route.originPort)"
+            let project = store.project(id: route.linkedProjectID)
+            localDomain = project?.hostname ?? route.linkedSiteDomain ?? route.localDomain
+            originPort = "\(project?.port ?? route.originPort)"
             linkedSiteDomain = route.linkedSiteDomain ?? ""
             linkedProjectID = route.linkedProjectID ?? ""
             active = route.active
@@ -258,6 +234,7 @@ public struct TunnelFormSheet: View {
         let normalizedPublicDomain = NestValidation.normalizedDomain(publicDomain)
         let normalizedLocalDomain = NestValidation.normalizedDomain(localDomain)
         let hostname = "\(normalizedSubdomain).\(normalizedPublicDomain)"
+        let linkMode: TunnelLinkMode = linkedSiteDomain.isEmpty && linkedProjectID.isEmpty ? .manual : .linked
         let candidate = TunnelRoute(
             id: mode.id,
             kind: kind,
@@ -267,7 +244,8 @@ public struct TunnelFormSheet: View {
             originPort: parsedPort,
             active: active,
             linkedSiteDomain: linkedSiteDomain.isEmpty ? nil : linkedSiteDomain,
-            linkedProjectID: linkedProjectID.isEmpty ? nil : linkedProjectID
+            linkedProjectID: linkedProjectID.isEmpty ? nil : linkedProjectID,
+            linkMode: linkMode
         )
 
         let issues = NestValidation.tunnelRouteIssues(candidate)
@@ -290,31 +268,14 @@ public struct TunnelFormSheet: View {
             return
         }
 
+        var savedRoute = candidate
         switch mode {
         case .add:
-            store.addTunnelRoute(
-                TunnelRoute(
-                    id: UUID().uuidString,
-                    kind: kind,
-                    subdomain: normalizedSubdomain,
-                    publicDomain: normalizedPublicDomain,
-                    localDomain: normalizedLocalDomain,
-                    originPort: parsedPort,
-                    active: active,
-                    linkedSiteDomain: linkedSiteDomain.isEmpty ? nil : linkedSiteDomain,
-                    linkedProjectID: linkedProjectID.isEmpty ? nil : linkedProjectID
-                )
-            )
-        case .edit(var route):
-            route.kind = kind
-            route.subdomain = normalizedSubdomain
-            route.publicDomain = normalizedPublicDomain
-            route.localDomain = normalizedLocalDomain
-            route.originPort = parsedPort
-            route.active = active
-            route.linkedSiteDomain = linkedSiteDomain.isEmpty ? nil : linkedSiteDomain
-            route.linkedProjectID = linkedProjectID.isEmpty ? nil : linkedProjectID
-            store.updateTunnelRoute(route)
+            savedRoute.id = UUID().uuidString
+            store.addTunnelRoute(savedRoute)
+        case .edit(let route):
+            savedRoute.createdAt = route.createdAt
+            store.updateTunnelRoute(savedRoute)
         }
 
         if let error = store.saveError(.tunnelRoutes) {

@@ -5,17 +5,20 @@ public struct ProjectLaunchPlan: Sendable {
     public var projectName: String
     public var port: Int
     public var definition: LaunchAgentDefinition
+    public var portIssue: String?
 
     public init(
         projectID: String,
         projectName: String,
         port: Int,
-        definition: LaunchAgentDefinition
+        definition: LaunchAgentDefinition,
+        portIssue: String? = nil
     ) {
         self.projectID = projectID
         self.projectName = projectName
         self.port = port
         self.definition = definition
+        self.portIssue = portIssue
     }
 }
 
@@ -46,7 +49,8 @@ public enum ProjectLaunchPlanner {
                 standardOutPath: project.logPath,
                 standardErrorPath: project.logPath,
                 keepAlive: false
-            )
+            ),
+            portIssue: NestValidation.commandPortIssue(project)
         )
     }
 

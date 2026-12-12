@@ -6,6 +6,7 @@ public struct ConfigPreviewView: View {
     /// Read only when saving; observing the controller would re-render the editor on every
     /// service status change.
     @Environment(\.actionProcessController) private var processController
+    @Environment(\.workspaceLayout) private var layout
     @State private var selectedConfig: ConfigFile = .caddyfile
     @State private var confirmDiscard = false
 
@@ -17,6 +18,10 @@ public struct ConfigPreviewView: View {
     }
     public init() {}
     private var path: String {
+        if let directory = AppSettings.reviewDirectory {
+            if selectedConfig == .database { return directory + "/my.cnf" }
+            if selectedConfig == .php { return directory + "/php.ini" }
+        }
         switch selectedConfig {
         case .caddyfile: return store.settings.caddyConfigDirectory + "/Caddyfile"
         case .cloudflared: return store.settings.cloudflareSettings.configPath
@@ -29,51 +34,56 @@ public struct ConfigPreviewView: View {
     }
     private var dirty: Bool { documents.drafts[path]?.dirty ?? false }
     public var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Picker("Configuration file", selection: $selectedConfig) {
-                    ForEach(ConfigFile.allCases) { Text($0.rawValue).tag($0) }
-                }.frame(maxWidth: 260).disabled(documents.busy)
-                Text(dirty ? "Unsaved changes" : "").font(.caption).foregroundStyle(.orange)
-                Spacer()
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Menu {
+                    Picker("Configuration file", selection: $selectedConfig) {
+                        ForEach(ConfigFile.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.inline)
+                } label: {
+                    Label(selectedConfig.rawValue, systemImage: "doc.text")
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("Configuration file")
+                .accessibilityValue(selectedConfig.rawValue)
+                .disabled(documents.busy)
+                if dirty { Text("Unsaved changes").font(.callout).foregroundStyle(.orange) }
+                Spacer(minLength: 0)
                 if !selectedConfig.generated {
-                    Menu("Recovery") {
+                    WorkspaceMenu(title: "Recovery") {
                         Button("Restore Previous Version") { documents.restoreBackup(path: path) }
                             .disabled(!FileManager.default.fileExists(atPath: ConfigurationService.backupPath(for: path)))
                         Button("Discard & Reload", role: .destructive) { confirmDiscard = true }
                     }
+                    .disabled(documents.busy)
                     Button(selectedConfig == .php || selectedConfig == .database ? "Save" : "Save & Apply", action: save)
+                        .buttonStyle(WorkspaceButtonStyle(primary: true))
                         .keyboardShortcut("s", modifiers: .command)
-                        .disabled(documents.busy || documents.drafts[path] == nil)
+                        .disabled(documents.busy || documents.drafts[path] == nil || AppSettings.reviewDirectory != nil)
                 }
-            }.padding(12).background(.bar)
-            HStack {
-                Text(path).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                Spacer()
-            }.padding(.horizontal, 12).padding(.vertical, 6)
-            if selectedConfig.generated {
-                Text("Generated from your sites and routes. Edit those records to change routing; use Overrides for custom Caddy configuration.")
-                    .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
-            // Status is tied to the file it came from, so it never shows on another file.
-            if let error = documents.error(for: path) { Text(error).foregroundStyle(.red).textSelection(.enabled).padding(8) }
-            if let message = documents.message(for: path) { Text(message).foregroundStyle(.secondary).padding(8) }
-            Divider()
+            .frame(minHeight: 35)
+            WorkspaceFilePath(path: path)
             if selectedConfig.generated {
-                ScrollView([.vertical, .horizontal]) {
-                    Text(documents.drafts[path]?.content ?? "").font(.system(.callout, design: .monospaced))
-                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .topLeading).padding(12)
-                }
-            } else {
-                ConfigTextEditor(
-                    text: Binding(get: { documents.drafts[path]?.content ?? "" }, set: { documents.edit(path: path, content: $0) }),
-                    // Without a loaded draft there is nothing to edit; typing would be discarded.
-                    isEditable: !documents.busy && documents.drafts[path] != nil,
-                    accessibilityLabel: "\(selectedConfig.rawValue) configuration editor"
-                )
-                .id(path) // One editor, and one undo history, per file.
+                Text(selectedConfig == .caddyfile
+                     ? "Edit Sites and Projects to change these routes. Use Overrides for custom Caddy configuration."
+                     : "Edit Tunnels to change the routes in this file.")
+                    .foregroundStyle(Color.workspaceSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            if let error = documents.error(for: path) {
+                WorkspaceFormNotice(message: error, isError: true)
+            }
+            if let message = documents.message(for: path) {
+                Text(message).foregroundStyle(Color.workspaceSecondary).textSelection(.enabled)
+            }
+            editor.workspaceEditor()
         }
+        .padding(.horizontal, layout.inset)
+        .padding(.top, layout.short ? 10 : 18)
+        .padding(.bottom, layout.inset)
         .task(id: path) {
             if selectedConfig.generated { documents.discard(path: path) }
             else { documents.load(path: path) }
@@ -83,17 +93,38 @@ public struct ConfigPreviewView: View {
             Button("Cancel", role: .cancel) {}
         }
     }
+
+    @ViewBuilder private var editor: some View {
+        if selectedConfig.generated {
+            ScrollView([.vertical, .horizontal]) {
+                Text(documents.drafts[path]?.content ?? "")
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(16)
+            }
+        } else {
+            ConfigTextEditor(
+                text: Binding(get: { documents.drafts[path]?.content ?? "" }, set: { documents.edit(path: path, content: $0) }),
+                isEditable: !documents.busy && documents.drafts[path] != nil && AppSettings.reviewDirectory == nil,
+                accessibilityLabel: "\(selectedConfig.rawValue) configuration editor"
+            )
+            .id(path) // Keep a separate undo history for each file.
+        }
+    }
+
     private func save() {
         let target = path
+        guard let draft = documents.drafts[target] else { return }
+        let baseline = ConfigurationService.Baseline(draft.existed ? draft.baseline : nil)
         let config = selectedConfig
         let settings = store.settings
         let running = processController?.frankenphpRunning ?? false
         Task {
             await documents.save(path: target) { content in
                 if config == .security || config == .snippet || config == .overrides {
-                    return try await ConfigurationService.shared.saveCaddySupport(content: content, path: target, settings: settings, running: running)
+                    return try await ConfigurationService.shared.saveCaddySupport(content: content, path: target, settings: settings, running: running, baseline: baseline)
                 }
-                try await ConfigurationService.shared.save(content: content, path: target)
+                try await ConfigurationService.shared.save(content: content, path: target, baseline: baseline)
                 return "Saved • restart \(config == .php ? "FrankenPHP" : "MariaDB") to apply."
             }
         }

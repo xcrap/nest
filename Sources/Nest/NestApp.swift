@@ -19,7 +19,8 @@ struct NestApp: App {
         Window("Nest", id: MainWindowScene.id) {
             MainWindowSceneView(appDelegate: appDelegate)
         }
-        .defaultSize(width: 960, height: 640)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1100, height: 720)
         .windowResizability(.contentMinSize)
         .commands {
             SectionCommands()
@@ -67,6 +68,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusMenu = NSMenu()
     private var statusTimer: Timer?
     private var statusObservation: AnyCancellable?
+    private var reviewObservation: AnyCancellable?
     private var didReconcileNetwork = false
     private var didFinishSetup = false
 
@@ -99,6 +101,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         _ = updaterController
         setupStatusBar()
+        reviewObservation = processController.$tunnelReview.compactMap { $0?.id }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] id in
+                guard let self, self.processController.tunnelReview?.id == id,
+                      !NSApp.windows.contains(where: { $0.title == "Nest" && $0.isVisible && !$0.isMiniaturized })
+                else { return }
+                self.showMainWindow()
+            }
         reconcileNetworkAtLaunchIfNeeded()
 
         NSWorkspace.shared.notificationCenter.addObserver(

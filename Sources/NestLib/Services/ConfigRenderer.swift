@@ -55,12 +55,25 @@ public struct ConfigRenderer {
         }
 
         var projectNames: [String: [String]] = [:]
+        var proxyTargets: [Int: AppProject] = [:]
         for project in projects {
             guard let localDomain = project.localDomain else { continue }
             for issue in NestValidation.localDomainIssues(project) + NestValidation.portIssues(project.port, field: "Project port") {
                 issues.append("\(localDomain): \(issue)")
             }
             projectNames[localDomain, default: []].append(project.name)
+            // Validate only Caddy routes here. Older unrouted projects may share a
+            // default port and existing aliases for the same server are harmless.
+            if let service = ProjectPortChecker.reserved[project.port] {
+                issues.append("\(localDomain) cannot use port \(project.port) because it is reserved for \(service). Choose another project port.")
+            } else if let other = proxyTargets[project.port] {
+                if other.localDomain != localDomain &&
+                    (other.directory != project.directory || other.command != project.command) {
+                    issues.append("'\(other.name)' and '\(project.name)' both use port \(project.port). Choose a different port for one project.")
+                }
+            } else {
+                proxyTargets[project.port] = project
+            }
         }
 
         // Caddy refuses a config that defines the same site address twice.

@@ -68,17 +68,28 @@ public actor ConfigurationService {
             .appendingPathComponent(parent.lastPathComponent + "-" + file.lastPathComponent + ".previous").path
     }
 
-    /// Call only after validation. A rejected apply restores the previous file.
-    public func save(content: String, path: String, apply: Reload? = nil) async throws {
-        await acquire(.files)
-        defer { release(.files) }
-        try await commit(content: content, path: path, apply: apply)
+    /// The editor's last observed bytes, checked again after staged validation.
+    public enum Baseline: Equatable, Sendable {
+        case missing, existing(Data)
+
+        public init(_ text: String?) {
+            self = text.map { .existing(Data($0.utf8)) } ?? .missing
+        }
     }
 
-    private func commit(content: String, path: String, apply: Reload? = nil) async throws {
+    public func save(content: String, path: String, baseline: Baseline? = nil, apply: Reload? = nil) async throws {
+        await acquire(.files)
+        defer { release(.files) }
+        try await commit(content: content, path: path, baseline: baseline, apply: apply)
+    }
+
+    private func commit(content: String, path: String, baseline: Baseline? = nil, apply: Reload? = nil) async throws {
         let url = URL(fileURLWithPath: path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let old = FileManager.default.fileExists(atPath: path) ? try Data(contentsOf: url) : nil
+        if let baseline, baseline != (old.map(Baseline.existing) ?? .missing) {
+            throw ConfigurationFailure("This file changed while saving. Copy your draft before choosing Discard & Reload.")
+        }
         let new = Data(content.utf8)
         // Saving unchanged content rewrites nothing, so the backup keeps the real previous
         // version for "Restore Previous Version". The apply still runs (e.g. a re-apply).
@@ -96,6 +107,9 @@ public actor ConfigurationService {
         } catch {
             guard changed else { throw error }
             do {
+                guard try Data(contentsOf: url) == new else {
+                    throw ConfigurationFailure("A newer external edit was left in place.")
+                }
                 if let old { try old.write(to: url, options: .atomic) }
                 else { try FileManager.default.removeItem(at: url) }
             } catch let restoreError {
@@ -128,7 +142,7 @@ public actor ConfigurationService {
         guard result.status == 0 else { throw ConfigurationFailure("Invalid Caddy configuration: \(result.output)") }
     }
 
-    public func saveCaddySupport(content: String, path: String, settings: AppSettings, running: Bool) async throws -> String {
+    public func saveCaddySupport(content: String, path: String, settings: AppSettings, running: Bool, baseline: Baseline? = nil) async throws -> String {
         await acquire(.files)
         defer { release(.files) }
         var config = settings.caddyConfigDirectory
@@ -168,7 +182,7 @@ public actor ConfigurationService {
         }
         try await validateCaddy(Self.redirectingPaths(in: active, mappings), binary: settings.runtimePaths.frankenphpBinary)
         let reload = self.reload
-        try await commit(content: content, path: path, apply: running ? { _ in try await reload(active) } : nil)
+        try await commit(content: content, path: path, baseline: baseline, apply: running ? { _ in try await reload(active) } : nil)
         return running ? "Saved and applied" : "Saved • FrankenPHP stopped"
     }
 
@@ -190,13 +204,15 @@ public actor ConfigurationService {
 
     public func applyTunnel(settings: AppSettings, routes: [TunnelRoute], sites: [Site], projects: [AppProject],
                             running: Bool, push: Bool,
-                            restart: @escaping () async throws -> Void,
+                            restart: (() async throws -> Void)? = nil,
+                            approvedPreview: TunnelSyncPreview? = nil,
+                            recoverConnector: (() async throws -> Void)? = nil,
                             pushConfiguration: (() async throws -> Void)? = nil) async throws -> String {
         try await applyTunnelLocally(settings: settings, routes: routes, sites: sites, projects: projects,
-                                     running: running, restart: restart)
+                                     running: running, restart: restart, recoverConnector: recoverConnector)
         // Publishing (DNS records + ingress), not just the ingress push, so the app and nestctl behave alike.
         let pushAction = pushConfiguration ?? {
-            try await CloudflareService.publishTunnel(settings: settings.cloudflareSettings, routes: routes, sites: sites, projects: projects)
+            try await CloudflareService.publishTunnel(settings: settings.cloudflareSettings, routes: routes, sites: sites, projects: projects, approvedPreview: approvedPreview)
         }
         // A remote push is not rolled back implicitly: report its partial outcome honestly.
         // It runs outside the lock so a slow network never blocks the next local apply.
@@ -208,7 +224,8 @@ public actor ConfigurationService {
     }
 
     private func applyTunnelLocally(settings: AppSettings, routes: [TunnelRoute], sites: [Site], projects: [AppProject],
-                                    running: Bool, restart: @escaping () async throws -> Void) async throws {
+                                    running: Bool, restart: (() async throws -> Void)?,
+                                    recoverConnector: (() async throws -> Void)?) async throws {
         await acquire(.tunnel)
         defer { release(.tunnel) }
         let renderer = TunnelConfigRenderer(settings: settings.cloudflareSettings)
@@ -220,16 +237,26 @@ public actor ConfigurationService {
         try content.write(to: candidate, atomically: true, encoding: .utf8)
         let check = await command(settings.runtimePaths.cloudflaredBinary, ["--config", candidate.path, "tunnel", "ingress", "validate"])
         guard check.status == 0 else { throw ConfigurationFailure("Invalid tunnel configuration: \(check.output)") }
+        // Capture the installed definition before starting a replacement, including when
+        // the new config path differs from the one used by the running connector.
+        let previous = running && restart == nil ? try await ConnectorRecovery.capture() : nil
         var attemptedRestart = false
         do {
             try await commit(content: content, path: settings.cloudflareSettings.configPath, apply: { _ in
-                if running { attemptedRestart = true; try await restart() }
+                if running {
+                    attemptedRestart = true
+                    if let restart { try await restart() }
+                    else { try await ProcessController.restartConnector(settings: settings) }
+                }
             })
         } catch {
             if attemptedRestart {
-                do { try await restart() }
+                do {
+                    if let recoverConnector { try await recoverConnector() }
+                    else if let previous { try await previous.restore() }
+                }
                 catch let recoveryError {
-                    throw ConfigurationFailure("\(error.localizedDescription). Restarting the previous configuration also failed: \(recoveryError.localizedDescription)")
+                    throw ConfigurationFailure("\(error.localizedDescription). Connector recovery also failed: \(recoveryError.localizedDescription)")
                 }
             }
             throw error

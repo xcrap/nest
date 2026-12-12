@@ -64,7 +64,12 @@ public enum LaunchAgentService {
             return CommandResult(status: -1, output: error.localizedDescription)
         }
 
-        let serviceTarget = serviceTarget(for: definition.label)
+        return bootstrap(label: definition.label, plistPath: plistPath, launchctl: launchctl, pause: pause)
+    }
+
+    static func bootstrap(label: String, plistPath: String,
+                          launchctl: ([String]) -> CommandResult, pause: (TimeInterval) -> Void) -> CommandResult {
+        let serviceTarget = serviceTarget(for: label)
         func isLoaded() -> Bool { launchctl(["print", serviceTarget]).status == 0 }
         _ = launchctl(["enable", serviceTarget])
         if isLoaded() {

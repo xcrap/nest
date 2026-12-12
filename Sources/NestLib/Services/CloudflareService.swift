@@ -69,22 +69,6 @@ private struct CloudflareAPIResponse<ResultType: Decodable>: Decodable {
     }
 }
 
-private struct CloudflareRemoteTunnelConfiguration: Decodable {
-    var config: Configuration?
-
-    struct Configuration: Decodable {
-        var warpRouting: WarpRouting?
-
-        enum CodingKeys: String, CodingKey {
-            case warpRouting = "warp-routing"
-        }
-    }
-
-    struct WarpRouting: Decodable {
-        var enabled: Bool?
-    }
-}
-
 private struct CloudflareEmptyPayload: Decodable {}
 
 private struct CloudflareZone: Decodable {
@@ -94,35 +78,6 @@ private struct CloudflareZone: Decodable {
 private struct CloudflareAPIError: Decodable {
     var code: Int?
     var message: String
-}
-
-private struct CloudflareTunnelConfigurationPayload: Encodable {
-    var config: Configuration
-
-    struct Configuration: Encodable {
-        var ingress: [IngressRule]
-        var warpRouting: WarpRouting
-
-        enum CodingKeys: String, CodingKey {
-            case ingress
-            case warpRouting = "warp-routing"
-        }
-    }
-
-    struct IngressRule: Encodable {
-        var hostname: String
-        var service: String
-        var originRequest: OriginRequest
-    }
-
-    struct OriginRequest: Encodable {
-        var noTLSVerify: Bool?
-        var httpHostHeader: String
-    }
-
-    struct WarpRouting: Encodable {
-        var enabled: Bool
-    }
 }
 
 /// Zone names never change for a zone ID, so one lookup per process is enough.
@@ -474,6 +429,7 @@ public enum CloudflareService {
         routes: [TunnelRoute],
         sites: [Site],
         projects: [AppProject],
+        approvedPreview: TunnelSyncPreview? = nil,
         session: URLSession = defaultSession
     ) async throws {
         guard settings.hasLocalConfiguration else { throw CloudflareServiceError.missingLocalConfiguration }
@@ -481,12 +437,17 @@ public enum CloudflareService {
         let issues = TunnelConfigRenderer(settings: settings).validationIssues(routes: routes, sites: sites, projects: projects)
         guard issues.isEmpty else { throw CloudflareServiceError.invalidTunnelConfiguration(issues) }
 
+        let current = try await previewTunnel(settings: settings, routes: routes, sites: sites,
+                                              projects: projects, session: session)
+        try requireApproval(for: current, approvedPreview: approvedPreview)
+
         let failures = try await ensureTunnelDNS(
             hostnames: routes.filter(\.active).map(\.publicHostname), settings: settings, session: session)
         let failureSummary = summarize(failures)
 
         do {
-            try await pushTunnelConfiguration(settings: settings, routes: routes, sites: sites, projects: projects, session: session)
+            try await pushTunnelConfiguration(settings: settings, routes: routes, sites: sites, projects: projects,
+                                              approvedPreview: current, session: session)
         } catch {
             if failures.isEmpty {
                 throw ConfigurationFailure("DNS is ready, but publishing routes failed: \(error.localizedDescription)")
@@ -525,51 +486,74 @@ public enum CloudflareService {
         )
     }
 
-    public static func pushTunnelConfiguration(
+    /// A preview reads only the remote configuration. It never writes DNS or starts a connector.
+    public static func previewTunnel(
         settings: CloudflareSettings,
         routes: [TunnelRoute],
         sites: [Site],
         projects: [AppProject],
         session: URLSession = defaultSession
-    ) async throws {
-        guard settings.hasLocalConfiguration else {
-            throw CloudflareServiceError.missingLocalConfiguration
-        }
-        try requireAPI(settings, zone: false, tunnel: true)
+    ) async throws -> TunnelSyncPreview {
+        try await tunnelPlan(settings: settings, routes: routes, sites: sites, projects: projects,
+                             session: session).preview
+    }
 
+    private static var stalePreview: ConfigurationFailure {
+        ConfigurationFailure("The tunnel changed since the preview. Review the current rules before publishing.")
+    }
+
+    private static func requireApproval(for preview: TunnelSyncPreview, approvedPreview: TunnelSyncPreview?) throws {
+        if let approvedPreview {
+            guard preview == approvedPreview else { throw stalePreview }
+        } else if preview.requiresConfirmation {
+            throw ConfigurationFailure("Review and confirm the Cloudflare sync preview before replacing existing rules.")
+        }
+    }
+
+    private static func configurationURL(_ settings: CloudflareSettings) -> URL {
+        URL(string: "\(apiBase)/accounts/\(settings.accountId)/cfd_tunnel/\(settings.tunnelId)/configurations")!
+    }
+
+    private static func tunnelPlan(
+        settings: CloudflareSettings,
+        routes: [TunnelRoute],
+        sites: [Site],
+        projects: [AppProject],
+        session: URLSession
+    ) async throws -> TunnelSyncPlan {
+        guard settings.hasLocalConfiguration else { throw CloudflareServiceError.missingLocalConfiguration }
+        try requireAPI(settings, zone: true, tunnel: true)
         let renderer = TunnelConfigRenderer(settings: settings)
         let issues = renderer.validationIssues(routes: routes, sites: sites, projects: projects)
-        guard issues.isEmpty else {
-            throw CloudflareServiceError.invalidTunnelConfiguration(issues)
-        }
+        guard issues.isEmpty else { throw CloudflareServiceError.invalidTunnelConfiguration(issues) }
 
-        let resolvedRoutes = renderer.resolvedRoutes(routes: routes, sites: sites, projects: projects)
-        let url = URL(string: "\(apiBase)/accounts/\(settings.accountId)/cfd_tunnel/\(settings.tunnelId)/configurations")!
-        // Nest owns the ingress list, but WARP private-network routing is configured elsewhere: keep it.
-        let warpRoutingEnabled = try await remoteWarpRoutingEnabled(url: url, settings: settings, session: session)
-        let payload = CloudflareTunnelConfigurationPayload(
-            config: .init(
-                ingress: resolvedRoutes.map {
-                    .init(
-                        hostname: $0.hostname,
-                        service: $0.service,
-                        originRequest: .init(
-                            noTLSVerify: $0.noTLSVerify ? true : nil,
-                            httpHostHeader: $0.httpHostHeader
-                        )
-                    )
-                } + [
-                    .init(
-                        hostname: "",
-                        service: "http_status:404",
-                        originRequest: .init(noTLSVerify: nil, httpHostHeader: "")
-                    )
-                ],
-                warpRouting: .init(enabled: warpRoutingEnabled)
-            )
-        )
+        let request = apiRequest(configurationURL(settings), settings: settings)
+        let (data, response) = try await session.data(for: request)
+        _ = try decodeAPIResponse(CloudflareEmptyPayload.self, data: data, response: response,
+            defaultFailureMessage: "Failed to read the current tunnel configuration.")
+        // Keep unknown fields intact. A malformed response must never look like an empty tunnel.
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = json["result"] as? [String: Any] else { throw CloudflareServiceError.invalidResponse }
+        guard let config = result["config"] as? [String: Any] else { throw CloudflareServiceError.invalidResponse }
 
-        let request = apiRequest(url, method: "PUT", settings: settings, body: try JSONEncoder().encode(payload))
+        return try TunnelSyncPlan(settings: settings, routes: routes,
+            resolved: renderer.resolvedRoutes(routes: routes, sites: sites, projects: projects), config: config)
+    }
+
+    public static func pushTunnelConfiguration(
+        settings: CloudflareSettings,
+        routes: [TunnelRoute],
+        sites: [Site],
+        projects: [AppProject],
+        approvedPreview: TunnelSyncPreview? = nil,
+        session: URLSession = defaultSession
+    ) async throws {
+        // DNS can take a while. Check the latest configuration again immediately before the PUT.
+        let plan = try await tunnelPlan(settings: settings, routes: routes, sites: sites, projects: projects,
+                                        session: session)
+        try requireApproval(for: plan.preview, approvedPreview: approvedPreview)
+        guard plan.preview.hasChanges else { return }
+        let request = apiRequest(configurationURL(settings), method: "PUT", settings: settings, body: plan.payload)
         let (data, response) = try await session.data(for: request)
         _ = try decodeAPIResponse(
             CloudflareEmptyPayload.self,
@@ -578,17 +562,5 @@ public enum CloudflareService {
             defaultFailureMessage: "Failed to push tunnel configuration.",
             requireResult: false
         )
-    }
-
-    private static func remoteWarpRoutingEnabled(url: URL, settings: CloudflareSettings, session: URLSession) async throws -> Bool {
-        let (data, response) = try await session.data(for: apiRequest(url, settings: settings))
-        let remote = try decodeAPIResponse(
-            CloudflareRemoteTunnelConfiguration.self,
-            data: data,
-            response: response,
-            defaultFailureMessage: "Failed to read the current tunnel configuration.",
-            requireResult: false
-        )
-        return remote?.config?.warpRouting?.enabled ?? false
     }
 }

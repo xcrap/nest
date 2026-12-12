@@ -14,7 +14,7 @@ public enum SidebarItem: String, CaseIterable, Identifiable {
         switch self {
         case .sites: return "globe"
         case .projects: return "square.stack.3d.up"
-        case .tunnels: return "network"
+        case .tunnels: return "point.3.connected.trianglepath.dotted"
         case .dns: return "icloud"
         case .logs: return "doc.text.magnifyingglass"
         case .settings: return "gearshape"
@@ -33,31 +33,57 @@ public struct ContentView: View {
         self.processController = processController
     }
 
-    /// The sidebar list reports nil when the selection is cleared; keep the current section.
-    private var listSelection: Binding<SidebarItem?> {
-        Binding(get: { selection }, set: { if let item = $0 { selection = item } })
-    }
+    @SceneStorage("nestSidebarVisible") private var sidebarVisible = true
+    @AppStorage("workspaceAppearance") private var appearance = "system"
 
     public var body: some View {
-        NavigationSplitView {
-            VStack(spacing: 0) {
-                List(SidebarItem.allCases, selection: listSelection) { item in
-                    Label {
-                        Text(item.rawValue)
-                    } icon: {
-                        Image(systemName: item.icon)
-                            .foregroundStyle(.primary)
-                    }
-                    .tag(item)
-                }
-                .listStyle(.sidebar)
-
-                Divider()
-
-                SidebarServicesView(store: store)
+        HSplitView {
+            if sidebarVisible {
+                WorkspaceSidebar(selection: $selection, appearance: $appearance, visible: $sidebarVisible)
+                    .frame(minWidth: 188, idealWidth: 216, maxWidth: 230)
             }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
-        } detail: {
+            GeometryReader { proxy in
+                detail
+                    .environment(\.workspaceLayout, WorkspaceLayout(compact: proxy.size.width < 735, short: proxy.size.height < 670))
+                    .background(Color.workspaceSurface)
+                    .overlay(alignment: .topLeading) {
+                        if !sidebarVisible {
+                            WorkspaceIconButton(title: "Show sidebar", icon: "sidebar.left") { sidebarVisible = true }
+                                .padding(.leading, 84).offset(y: -26)
+                        }
+                    }
+            }
+            .frame(minWidth: 555)
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .preferredColorScheme(appearance == "system" ? nil : (appearance == "light" ? .light : .dark))
+        .focusedSceneValue(\.nestSidebarVisible, $sidebarVisible)
+        .focusedSceneValue(\.sidebarSelection, $selection)
+        .background(TunnelReviewPresenter())
+        .onAppear { processController.markTunnelsPending(store: store) }
+        .onChange(of: store.sites) {
+            processController.applyCaddy(store: store)
+            syncSavedTunnels()
+        }
+        .onChange(of: store.tunnelRoutes) { syncSavedTunnels() }
+        .onChange(of: store.appProjects) {
+            processController.applyCaddy(store: store)
+            syncSavedTunnels()
+        }
+        .onChange(of: store.settings) {
+            processController.markCaddyPending(store: store)
+            syncSavedTunnels()
+        }
+        .onChange(of: store.caddyConfigurationError) { old, new in
+            processController.storageIssueChanged(previous: old, current: new, caddy: true)
+        }
+        .onChange(of: store.tunnelConfigurationError) { old, new in
+            processController.storageIssueChanged(previous: old, current: new, caddy: false)
+        }
+    }
+
+    private var detail: some View {
+        VStack(spacing: 0) {
             Group {
                 switch selection {
                 case .sites:
@@ -75,29 +101,9 @@ public struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .navigationSplitViewStyle(.balanced)
-        .focusedSceneValue(\.sidebarSelection, $selection)
-        .onAppear {
-            processController.markTunnelsPending(store: store)
-        }
-        .onChange(of: store.sites) {
-            processController.applyCaddy(store: store)
-            syncSavedTunnels()
-        }
-        .onChange(of: store.tunnelRoutes) { syncSavedTunnels() }
-        .onChange(of: store.appProjects) {
-            // Local `.test` domains are Caddy routes; edits that render the same Caddyfile are skipped.
-            processController.applyCaddy(store: store)
-            syncSavedTunnels()
-        }
-        .onChange(of: store.settings) {
-            processController.markCaddyPending(store: store)
-            syncSavedTunnels()
-        }
-        .safeAreaInset(edge: .bottom) {
             if let error = store.lastSaveError ?? store.credentialError ?? store.caddyConfigurationError ?? store.tunnelConfigurationError {
-                Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled).padding(8)
+                Divider()
+                Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled).padding(10)
             }
         }
     }
@@ -107,15 +113,128 @@ public struct ContentView: View {
     }
 }
 
-/// Start/stop rows for the services. The only part of the window that observes every
-/// service status change.
+private struct WorkspaceSidebar: View {
+    @EnvironmentObject private var store: SiteStore
+    @Binding var selection: SidebarItem
+    @Binding var appearance: String
+    @Binding var visible: Bool
+
+    var body: some View {
+        GeometryReader { proxy in
+            let compact = proxy.size.height < 630
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("Nest").font(.system(size: 15, weight: .semibold))
+                    Spacer()
+                    WorkspaceIconButton(title: "Hide sidebar", icon: "sidebar.left") { visible = false }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .frame(height: compact ? 34 : 43)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: compact ? 1 : 3) {
+                        section("Workspace")
+                        item(.sites, count: store.sites.count)
+                        item(.projects, count: store.appProjects.count)
+                        item(.tunnels, count: store.tunnelRoutes.count)
+                        section("Tools").padding(.top, compact ? 12 : 23)
+                        item(.dns)
+                        item(.logs)
+                    }
+                    .padding(.top, compact ? 6 : 16)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                SidebarServicesView(store: store, compact: compact)
+                    .disabled(AppSettings.reviewDirectory != nil)
+                Divider().padding(.vertical, compact ? 6 : 11)
+                HStack(spacing: 4) {
+                    item(.settings)
+                    AppearanceControl(choice: $appearance)
+                }
+                .padding(.bottom, compact ? 7 : 12)
+            }
+            .environment(\.workspaceLayout, WorkspaceLayout(short: compact))
+            .padding(.horizontal, 12)
+            .background(Color.workspaceSidebar)
+        }
+    }
+
+    private func section(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(Color.workspaceSecondary)
+            .padding(.leading, 12).padding(.bottom, 5)
+    }
+
+    private func item(_ section: SidebarItem, count: Int? = nil) -> some View {
+        SidebarButton(section: section, count: count, selection: $selection)
+    }
+}
+
+private struct SidebarButton: View {
+    let section: SidebarItem
+    let count: Int?
+    @Binding var selection: SidebarItem
+    @Environment(\.workspaceLayout) private var layout
+    @State private var hovered = false
+
+    var body: some View {
+        let active = section == selection
+        Button { selection = section } label: {
+            HStack(spacing: 11) {
+                Image(systemName: section.icon)
+                    .font(.system(size: 16)).frame(width: 19)
+                    .foregroundStyle(active ? Color.workspaceAccent : .workspaceSecondary)
+                Text(section.rawValue).font(.system(size: 14, weight: active ? .semibold : .regular))
+                Spacer(minLength: 0)
+                if let count {
+                    Text(count, format: .number).font(.system(size: 12)).monospacedDigit()
+                        .foregroundStyle(active ? Color.workspaceAccent : .workspaceSecondary)
+                }
+            }
+            .foregroundStyle(active ? Color.workspaceAccent : .primary)
+            .frame(height: layout.short ? 32 : 39)
+            .padding(.horizontal, 12)
+            .background(active ? Color.workspaceSelection : Color.primary.opacity(hovered ? 0.045 : 0), in: .rect(cornerRadius: 10))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(section.rawValue)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+private struct AppearanceControl: View {
+    @Binding var choice: String
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        WorkspaceIconButton(title: scheme == .dark ? "Use light appearance" : "Use dark appearance",
+                            icon: scheme == .dark ? "sun.max" : "moon") {
+            choice = scheme == .dark ? "light" : "dark"
+        }
+        .padding(.trailing, 4)
+        .contextMenu {
+            Picker("Appearance", selection: $choice) {
+                Text("Follow System").tag("system")
+                Text("Light").tag("light")
+                Text("Dark").tag("dark")
+            }
+            .pickerStyle(.inline)
+        }
+        .accessibilityAction(named: "Follow system appearance") { choice = "system" }
+    }
+}
+
 private struct SidebarServicesView: View {
     @EnvironmentObject private var processController: ProcessController
     /// Read at action time only.
     let store: SiteStore
+    let compact: Bool
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Services").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.workspaceSecondary)
+                .padding(.leading, 12).padding(.bottom, 5)
             serviceRow("FrankenPHP", running: processController.frankenphpRunning, error: processController.frankenphpError) {
                 if processController.frankenphpRunning {
                     processController.stopFrankenPHP()
@@ -138,29 +257,69 @@ private struct SidebarServicesView: View {
                 }
             }
         }
-        .padding(10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-        .padding(.horizontal, 8)
-        .padding(.vertical, 8)
     }
 
     private func serviceRow(_ name: String, running: Bool, error: String?, onToggle: @escaping () -> Void) -> some View {
-        let busy = processController.isServiceBusy(name)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Circle().fill(running ? Color.green : Color.secondary.opacity(0.2)).frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                Text(name).font(.callout).lineLimit(1)
-                    .accessibilityValue(running ? "Running" : "Stopped")
-                Spacer()
-                Button(busy ? "…" : (running ? "Stop" : "Start"), action: onToggle)
-                    .font(.callout).buttonStyle(.bordered).controlSize(.small)
-                    .disabled(busy)
-                    .accessibilityLabel("\(running ? "Stop" : "Start") \(name)")
-            }
+        SidebarService(name: name, running: running, busy: processController.isServiceBusy(name),
+                       error: error, toggle: onToggle).frame(height: compact ? 30 : 38)
+    }
+}
+
+private struct SidebarService: View {
+    let name: String
+    let running: Bool
+    let busy: Bool
+    let error: String?
+    let toggle: () -> Void
+    @State private var showingError = false
+
+    var body: some View {
+        let action = "\(running ? "Stop" : "Start") \(name)"
+        HStack(spacing: 9) {
+            WorkspaceStatusDot(running: running)
+            Text(name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                .accessibilityValue(running ? "Running" : "Stopped")
+            Spacer(minLength: 0)
             if let error {
-                Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                Button("Show \(name) error", systemImage: "exclamationmark.triangle.fill") { showingError = true }
+                    .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.orange).help(error)
+                    .popover(isPresented: $showingError) {
+                        ScrollView { Text(error).textSelection(.enabled) }.frame(width: 325).frame(maxHeight: 205).padding()
+                    }
+            }
+            if busy {
+                ProgressView().controlSize(.small).frame(width: 24, height: 24)
+            } else {
+                Button(action: toggle) {
+                    Image(systemName: running ? "stop.fill" : "play.fill")
+                        .font(.system(size: 10)).frame(width: 24, height: 24)
+                        .overlay { Circle().strokeBorder(Color.workspaceLine) }
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain).foregroundStyle(Color.workspaceSecondary)
+                .accessibilityLabel(action).help(action)
             }
         }
+        .padding(.leading, 13).padding(.trailing, 6)
+    }
+}
+
+/// Present reviews from any section, including changes made in project and site forms.
+private struct TunnelReviewPresenter: View {
+    @EnvironmentObject private var store: SiteStore
+    @EnvironmentObject private var controller: ProcessController
+
+    var body: some View {
+        Color.clear
+            .sheet(item: Binding(get: { controller.tunnelReview }, set: { _ in })) { review in
+                TunnelSyncPreviewView(preview: review.preview, onImport: { _ in
+                    controller.importTunnelReview(review.id, store: store)
+                }, onPublish: {
+                    controller.approveTunnelReview(review.id, store: store)
+                }, onCancel: {
+                    controller.cancelTunnelReview(review.id)
+                })
+                .interactiveDismissDisabled()
+            }
     }
 }

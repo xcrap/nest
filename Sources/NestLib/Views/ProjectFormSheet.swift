@@ -26,7 +26,11 @@ public struct ProjectFormSheet: View {
     @State private var port = ""
     @State private var command = ""
     @State private var errorMessage: String?
+    @State private var suggestedPort: Int?
+    @State private var portAction: PortAction?
     @FocusState private var focusedField: Field?
+
+    private enum PortAction { case suggest, save }
 
     private enum Field: Hashable {
         case name
@@ -56,18 +60,95 @@ public struct ProjectFormSheet: View {
         if let domain = NestValidation.normalizedLocalDomain(localDomain) {
             return "Caddy serves https://\(domain) and forwards it to the project's port."
         }
-        return "Optional. Serves the project over HTTPS at a .test domain."
+        return "Use a .test address to open this project over HTTPS."
+    }
+
+    private var linkedAddresses: [String] {
+        guard let editingID else { return [] }
+        return store.tunnelRoutes.filter { $0.linkedProjectID == editingID }.map {
+            $0.active ? $0.publicHostname : "\($0.publicHostname) (disabled)"
+        }.sorted()
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            Int(port) != nil
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            form
-            Divider()
-            footer
+        WorkspaceForm(
+            title: isEditing ? "Edit Project" : "New Project",
+            icon: "square.stack.3d.up",
+            detail: "Projects keep running after you quit Nest.",
+            actionTitle: isEditing ? "Save Changes" : "Add Project",
+            canSave: canSave,
+            error: errorMessage,
+            pending: portAction == nil ? nil : "Checking ports…",
+            suggestion: suggestedPort.map { "Use \($0)" },
+            useSuggestion: {
+                guard let suggestedPort else { return }
+                port = String(suggestedPort)
+                focusedField = .port
+            },
+            cancel: { portAction = nil; dismiss() },
+            save: { portAction = .save }
+        ) {
+            HStack(spacing: 16) {
+                WorkspaceFormField(title: "Name") {
+                    WorkspaceFormInput(title: "Name", text: $name, prompt: "My App", focus: $focusedField, field: .name)
+                }
+                WorkspaceFormField(title: "Hostname") {
+                    WorkspaceFormInput(title: "Hostname", text: $hostname, prompt: "app.example.com",
+                                       focus: $focusedField, field: .hostname)
+                }
+            }
+
+            WorkspaceFormField(title: "Local Domain", optional: true) {
+                WorkspaceFormInput(title: "Local domain", text: $localDomain, prompt: "my-app",
+                                   focus: $focusedField, field: .localDomain, suffix: ".test")
+                    .accessibilityHint("Optional. The .test suffix is added automatically.")
+                Text(localDomainHelp).font(.callout).foregroundStyle(Color.workspaceSecondary)
+            }
+
+            WorkspaceFormField(title: "Directory") {
+                HStack(spacing: 10) {
+                    WorkspaceFormInput(title: "Directory", text: $directory, prompt: "~/Code/my-app",
+                                       focus: $focusedField, field: .directory)
+                    Button("Browse…", systemImage: "folder", action: pickDirectory)
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .accessibilityLabel("Browse for the project directory")
+                }
+            }
+
+            HStack(spacing: 16) {
+                WorkspaceFormField(title: "Port") {
+                    HStack(spacing: 8) {
+                        WorkspaceFormInput(title: "Port", text: $port, prompt: "3000", focus: $focusedField, field: .port)
+                        Button("Suggest") { portAction = .suggest }
+                            .buttonStyle(WorkspaceButtonStyle())
+                            .help("Find an available port")
+                            .accessibilityLabel("Suggest an available project port")
+                    }
+                }
+                .frame(width: 174)
+                WorkspaceFormField(title: "Command") {
+                    WorkspaceFormInput(title: "Command", text: $command, prompt: "Leave blank for automatic detection",
+                                       focus: $focusedField, field: .command)
+                }
+            }
+
+            let addresses = linkedAddresses
+            if !addresses.isEmpty {
+                WorkspaceFormField(title: "Linked public addresses") {
+                    Text(addresses.joined(separator: ", ")).textSelection(.enabled)
+                        .accessibilityLabel("Linked public addresses. \(addresses.joined(separator: ", "))")
+                    Text("Active tunnels follow changes to this project’s hostname and port.")
+                        .font(.callout).foregroundStyle(Color.workspaceSecondary)
+                }
+            }
         }
-        .frame(width: 520)
         .onAppear {
             if case .edit(let project) = mode {
                 name = project.name
@@ -79,135 +160,59 @@ public struct ProjectFormSheet: View {
             }
             focusedField = .name
         }
-    }
-
-    private var header: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(isEditing ? "Edit Project" : "New Project")
-                    .font(.headline)
-                Text("Projects run as external user services and keep running after Nest quits.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
+        .onChange(of: port) {
+            errorMessage = nil
+            suggestedPort = nil
         }
-        .padding(20)
-    }
-
-    private var form: some View {
-        VStack(spacing: 16) {
-            field("Name") {
-                TextField("Name", text: $name, prompt: Text("My App"))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .focused($focusedField, equals: .name)
-            }
-
-            field("Hostname") {
-                TextField("Hostname", text: $hostname, prompt: Text("app.example.com"))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .focused($focusedField, equals: .hostname)
-            }
-
-            field("Local Domain") {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 0) {
-                        TextField("Local domain", text: $localDomain, prompt: Text("my-app"))
-                            .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
-                            .focused($focusedField, equals: .localDomain)
-                            .accessibilityHint("Optional. The .test suffix is added automatically.")
-                        Text(".test")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 6)
-                            .accessibilityHidden(true)
-                    }
-                    Text(localDomainHelp)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            field("Directory") {
-                HStack(spacing: 8) {
-                    TextField("Directory", text: $directory, prompt: Text("~/Code/my-app"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focusedField, equals: .directory)
-                    Button("Browse...") { pickDirectory() }
-                        .controlSize(.small)
-                        .accessibilityLabel("Browse for the project directory")
-                }
-            }
-
-            HStack(spacing: 12) {
-                field("Port") {
-                    TextField("Port", text: $port, prompt: Text("3000"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focusedField, equals: .port)
-                }
-
-                field("Command") {
-                    TextField("Command", text: $command, prompt: Text("Leave blank to auto-detect"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focusedField, equals: .command)
-                }
-            }
-
-            if let errorMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(errorMessage)
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                    Spacer()
-                }
-            }
+        .task(id: portAction) {
+            guard let portAction else { return }
+            await checkPort(for: portAction)
         }
-        .padding(20)
     }
 
-    private var footer: some View {
-        HStack {
-            Button("Cancel") { dismiss() }
-                .keyboardShortcut(.cancelAction)
-            Spacer()
-            Button(isEditing ? "Save Changes" : "Add Project") { save() }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || Int(port) == nil)
-        }
-        .padding(20)
-    }
-
-    private func field(_ label: String, @ViewBuilder content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(.callout)
-                .fontWeight(.medium)
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            content()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func save() {
+    /// Suggestions are advisory. Save always takes a fresh snapshot, even after using a suggestion.
+    private func checkPort(for action: PortAction) async {
+        defer { portAction = nil }
         errorMessage = nil
-        guard let parsedPort = Int(port), parsedPort > 0 else {
-            errorMessage = "Port must be a valid number."
-            return
+        suggestedPort = nil
+        let projects = store.appProjects
+        let editingID = self.editingID
+        let parsedPort = Int(port) ?? 0
+        let review = AppSettings.reviewDirectory != nil
+        do {
+            let checked = await BlockingWork.run(qos: .userInitiated) {
+                Result {
+                    try ProjectPortChecker.check(port: parsedPort, projects: projects, editingID: editingID, listeners: { ports in
+                        if review { return [:] }
+                        return try PortInspector.checkedListeningSockets(ports: ports)
+                    })
+                }
+            }
+            guard !Task.isCancelled, portAction == action else { return }
+            let result = try checked.get()
+            guard store.appProjects == projects else {
+                errorMessage = "Projects changed while Nest checked the port. Try again."
+                return
+            }
+            if action == .suggest {
+                if let suggestion = result.suggestion {
+                    port = String(suggestion)
+                    focusedField = .port
+                } else {
+                    errorMessage = "No available port found nearby. Try another range."
+                }
+            } else if let issue = result.issue {
+                errorMessage = issue
+                suggestedPort = result.suggestion
+            } else {
+                save(port: parsedPort)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
         }
+    }
 
+    private func save(port parsedPort: Int) {
         let normalizedHostname = NestValidation.normalizedDomain(hostname)
         let localDomain = NestValidation.normalizedLocalDomain(self.localDomain)
         // Accept "~/…" as typed; services need the expanded path.
@@ -242,7 +247,7 @@ public struct ProjectFormSheet: View {
 
         switch mode {
         case .add:
-            _ = store.addProject(
+            let added = store.addProject(
                 name: name,
                 hostname: normalizedHostname,
                 directory: directory,
@@ -250,7 +255,10 @@ public struct ProjectFormSheet: View {
                 command: command,
                 localDomain: localDomain
             )
-            if let error = store.saveError(.projects) { errorMessage = error; return }
+            guard store.project(id: added.id) != nil else {
+                errorMessage = store.saveError(.projects) ?? store.saveError(.tunnelRoutes) ?? "Could not save the project."
+                return
+            }
         case .edit(var project):
             let previous = store.project(id: project.id) ?? project
             project.name = name
@@ -261,12 +269,13 @@ public struct ProjectFormSheet: View {
             project.localDomain = localDomain
             // Never restart onto a definition that did not reach disk: the next launch would load the old one.
             guard store.updateProject(project) else {
-                errorMessage = store.saveError(.projects) ?? "Could not save the project."
+                errorMessage = store.saveError(.projects) ?? store.saveError(.tunnelRoutes) ?? "Could not save the project."
                 return
             }
             // A running project keeps its old port/command until restarted; do it now so the
             // status and tunnel routes match what is actually serving.
-            if let updated = store.project(id: project.id), processController.isProjectRunning(previous),
+            if let updated = store.project(id: project.id),
+               processController.isProjectRunning(previous) || processController.hasProjectJob(previous),
                updated.port != previous.port || updated.command != previous.command || updated.directory != previous.directory {
                 processController.restartProject(from: previous, to: updated)
             }

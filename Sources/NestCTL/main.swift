@@ -14,35 +14,61 @@ struct NestCTL {
             ? AppSettings.developmentBundleIdentifier
             : AppSettings.productionBundleIdentifier
 
+        let reviewing = AppSettings.reviewDirectory != nil
+        if let index = arguments.firstIndex(of: "--review-data") {
+            guard reviewing, arguments.indices.contains(index + 1) else {
+                fputs("Fixture data requires a debug build and a directory.\n", stderr)
+                exit(64)
+            }
+            arguments.removeSubrange(index...(index + 1))
+        }
         guard let command = arguments.first else {
             usage()
             exit(64)
         }
 
         if ["help", "--help", "-h"].contains(command) { usage(); return }
-        // The Keychain is read only by commands that push to Cloudflare, so stop/render/doctor
-        // never raise a Keychain prompt and keep working over SSH or from launchd.
-        let store = SiteStore(loadsCredential: false)
+        if reviewing && !["explain", "render"].contains(command) {
+            fputs("Only explain and render are available with fixture data.\n", stderr)
+            exit(64)
+        }
+        if (command == "explain" && arguments.count != 2)
+            || (command == "preview-cloudflare" && arguments.count != 1)
+            || (command == "push-cloudflare" && arguments.count != 1 &&
+                !(arguments.count == 3 && arguments[1] == "--confirm")) {
+            usage(to: stderr)
+            exit(64)
+        }
+
+        // Diagnostics never migrate files. Only Cloudflare preview and push read the token.
+        let readOnly = ["explain", "render", "doctor", "preview-cloudflare", "push-cloudflare"].contains(command)
+        let store = SiteStore(loadsCredential: false, readOnly: readOnly)
         let target = arguments.dropFirst().first ?? "all"
-        let writesConfiguration = ["reload", "push-cloudflare"].contains(command)
-            || (command == "start" && target != "mariadb")
-            || command == "render"
-        if writesConfiguration, !store.unreadableFiles.isEmpty {
-            // Rendering from a partially loaded store would remove sites from the live config.
-            for error in store.persistenceErrors { fputs("\(error)\n", stderr) }
+        let storageError: String?
+        switch (command, target) {
+        case ("reload", _), ("start", "frankenphp"), ("render", "caddy"):
+            storageError = store.caddyConfigurationError
+        case ("preview-cloudflare", _), ("push-cloudflare", _),
+             ("start", "all"), ("start", "cloudflared"), ("render", "all"), ("render", "cloudflared"):
+            storageError = store.tunnelConfigurationError
+        default:
+            storageError = nil
+        }
+        if let storageError {
+            fputs("\(storageError)\n", stderr)
             exit(1)
         }
 
         do {
             switch command {
             case "start":
-                try await start(arguments.dropFirst().first ?? "all", store: store)
+                try await start(target, store: store)
             case "stop":
-                try await stop(arguments.dropFirst().first ?? "all")
+                try await stop(target)
             case "reload":
                 try await reload(store: store)
             case "render":
-                guard render(arguments.dropFirst().first ?? "all", store: store) else {
+                guard render(target, store: store) else {
                     fputs("Unknown render target: \(target)\n", stderr)
                     usage(to: stderr)
                     exit(2)
@@ -50,8 +76,12 @@ struct NestCTL {
             case "doctor":
                 let status = await doctor(store: store)
                 if status != 0 { exit(status) }
-            case "push-cloudflare":
-                try await pushCloudflare(store: store)
+            case "explain":
+                let report = try await RouteExplanation.inspect(hostname: target, store: store)
+                print(report.text)
+            case "preview-cloudflare", "push-cloudflare":
+                try await cloudflare(store: store, push: command == "push-cloudflare",
+                                     confirmation: arguments.count == 3 ? arguments[2] : nil)
             case "help", "--help", "-h":
                 usage()
             default:
@@ -73,7 +103,9 @@ struct NestCTL {
           nestctl [--dev] reload
           nestctl [--dev] render [caddy|cloudflared|all]
           nestctl [--dev] doctor
-          nestctl [--dev] push-cloudflare
+          nestctl [--dev] explain <domain>
+          nestctl [--dev] preview-cloudflare
+          nestctl [--dev] push-cloudflare [--confirm <preview-id>]
 
         Manages the installed Nest.app's data. Pass --dev to manage the development build instead.
 
@@ -159,6 +191,8 @@ struct NestCTL {
             print("[warning] \(issue)")
         }
 
+        let storageError = store.tunnelConfigurationError
+        if let storageError { print("[error] \(storageError)") }
         for error in store.persistenceErrors {
             print("[warning] \(error)")
         }
@@ -174,25 +208,38 @@ struct NestCTL {
                 print("  fix: \(command)")
             }
         }
+        if storageError != nil { return 1 }
         return PrerequisiteChecker.doctorExitStatus(runtimeIssues: runtimeIssues, checks: checks)
     }
 
     @MainActor
-    private static func pushCloudflare(store: SiteStore) async throws {
+    private static func cloudflare(store: SiteStore, push: Bool, confirmation: String?) async throws {
         store.loadCredentialIfNeeded()
-        if let error = store.credentialError ?? store.saveError(.settings) {
+        if let error = store.credentialError ?? store.tunnelConfigurationError {
             throw CLIError.requestFailed(error)
         }
-        try await applyCloudflared(store: store, start: false, push: true)
+        let preview = try await CloudflareService.previewTunnel(settings: store.settings.cloudflareSettings,
+            routes: store.tunnelRoutes, sites: store.sites, projects: store.appProjects)
+        print(preview.summary)
+        print("Preview ID  \(preview.confirmationID)")
+        guard push else { return }
+        if let confirmation, confirmation != preview.confirmationID {
+            throw CLIError.requestFailed("The preview has changed. Review the current changes and confirm the new preview ID.")
+        }
+        if preview.requiresConfirmation && confirmation == nil {
+            throw CLIError.requestFailed("Review these changes before running push-cloudflare --confirm \(preview.confirmationID).")
+        }
+        try await applyCloudflared(store: store, start: false, push: true, preview: preview)
     }
 
     @MainActor
-    private static func applyCloudflared(store: SiteStore, start: Bool, push: Bool) async throws {
+    private static func applyCloudflared(store: SiteStore, start: Bool, push: Bool,
+                                        preview: TunnelSyncPreview? = nil) async throws {
         let settings = store.settings
         let running = await Task.detached { LaunchAgentService.isRunning(label: ProcessController.cloudflaredLaunchAgentLabel) }.value
         let message = try await ConfigurationService.shared.applyTunnel(settings: settings, routes: store.tunnelRoutes,
             sites: store.sites, projects: store.appProjects, running: start || running, push: push,
-            restart: { try await ProcessController.restartConnector(settings: settings) })
+            approvedPreview: preview)
         print(message)
     }
 

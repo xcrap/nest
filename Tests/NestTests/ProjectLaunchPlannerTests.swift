@@ -42,6 +42,30 @@ enum ProjectLaunchPlannerTests {
         let lanPlan = ProjectLaunchPlanner.plan(for: lan, launchPath: "/usr/bin")
         assert(lanPlan.definition.environment["HOST"] == "0.0.0.0", "a command can opt in to network access")
 
+        // Literal overrides affect the launched command, while status and proxy use the form port.
+        var changed = project
+        let lifecycle = ProjectLifecycleService(
+            listeners: { _ in assert(false, "a rejected plan should not inspect ports"); return [] },
+            startAgent: { _ in assert(false, "a rejected plan should not bootstrap"); return .init(status: 1, output: "") }
+        )
+        for command in ["PORT=4000 bun run dev", "NODE_ENV=dev PORT='4000' npm start",
+                        "env PORT=4000 node index.js", "PORT=4000 bun run dev --port \"$PORT\"",
+                        "export PORT=4000; npm run dev", "PORT=invalid node index.js"] {
+            changed.command = command
+            let bad = ProjectLaunchPlanner.plan(for: changed, launchPath: "/usr/bin")
+            assert(NestValidation.projectIssues(changed).contains { $0.contains("PORT") }, "form should reject \(command)")
+            if let issue = bad.portIssue {
+                assert(lifecycle.start(bad, timeout: 0).error == issue, "old records should fail before launching \(command)")
+            } else {
+                assert(false, "missing port warning for \(command)")
+            }
+        }
+        for command in ["PORT=3999 npm start", "PORT=4000 PORT=3999 npm start",
+                        "node app.js PORT=4000", "echo 'PORT=4000'", "PORT=\"$PORT\" npm start"] {
+            changed.command = command
+            assert(NestValidation.projectIssues(changed).isEmpty, "matching, dynamic or nonassignment PORT in \(command)")
+        }
+
         return (passed, failed)
     }
 }

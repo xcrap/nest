@@ -28,32 +28,29 @@ public struct TunnelConfigRenderer {
     ) -> [ResolvedTunnelRoute] {
         routes
             .filter(\.active)
-            .compactMap { route in
-                switch route.kind {
-                case .php:
-                    let localDomain = sites.first(where: { $0.domain == route.linkedSiteDomain })?.domain ?? route.localDomain
-                    guard !localDomain.isEmpty else { return nil }
-                    let port = route.originPort > 0 ? route.originPort : 443
-                    return ResolvedTunnelRoute(
-                        hostname: route.publicHostname,
-                        service: "https://localhost:\(port)",
-                        httpHostHeader: localDomain,
-                        noTLSVerify: true
-                    )
-                case .app:
-                    let linkedProject = projects.first(where: { $0.id == route.linkedProjectID })
-                    let hostHeader = linkedProject?.hostname ?? route.localDomain
-                    let port = linkedProject?.port ?? route.originPort
-                    guard !hostHeader.isEmpty, port > 0 else { return nil }
-                    return ResolvedTunnelRoute(
-                        hostname: route.publicHostname,
-                        service: "http://localhost:\(port)",
-                        httpHostHeader: hostHeader,
-                        noTLSVerify: false
-                    )
-                }
-            }
+            .compactMap { destination(for: $0, sites: sites, projects: projects) }
             .sorted { $0.hostname.localizedCaseInsensitiveCompare($1.hostname) == .orderedAscending }
+    }
+
+    /// The table and the generated ingress use the same effective destination.
+    /// Disabled routes can also be inspected without enabling them.
+    public func destination(for route: TunnelRoute, sites: [Site], projects: [AppProject]) -> ResolvedTunnelRoute? {
+        switch route.kind {
+        case .php:
+            let site = route.linkMode == .manual ? nil : sites.first { $0.domain == route.linkedSiteDomain }
+            let host = site?.domain ?? route.localDomain
+            guard !host.isEmpty else { return nil }
+            let port = route.originPort > 0 ? route.originPort : 443
+            return ResolvedTunnelRoute(hostname: route.publicHostname, service: "https://localhost:\(port)",
+                                       httpHostHeader: host, noTLSVerify: true)
+        case .app:
+            let project = route.linkMode == .manual ? nil : projects.first { $0.id == route.linkedProjectID }
+            let host = project?.hostname ?? route.localDomain
+            let port = project?.port ?? route.originPort
+            guard !host.isEmpty, port > 0 else { return nil }
+            return ResolvedTunnelRoute(hostname: route.publicHostname, service: "http://localhost:\(port)",
+                                       httpHostHeader: host, noTLSVerify: false)
+        }
     }
 
     public func validationIssues(

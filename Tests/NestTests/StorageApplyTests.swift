@@ -59,6 +59,126 @@ enum StorageApplyTests {
             check(publishedCounts == [0], "a readable empty store can publish removal of the last route")
         } catch { check(false, "storage apply fixtures: \(error)") }
 
+        let defaults = AppSettings(runtimePaths: RuntimePaths(frankenphpBinary: "/fixture/frankenphp"),
+                                   hasDetectedRuntimePaths: true)
+        func openStore(_ directory: URL, readOnly: Bool = false) -> SiteStore {
+            SiteStore(dataDirectory: directory, defaults: defaults, runOneTimeMigrations: false,
+                      credentialStore: MemoryCredentialStore(), readOnly: readOnly)
+        }
+        let renderer = TunnelConfigRenderer(settings: defaults.cloudflareSettings)
+        do {
+            let directory = root.appendingPathComponent("owners")
+            let store = openStore(directory)
+            var project = store.addProject(name: "Portal", hostname: "app.example.com", directory: directory.path, port: 3000, command: "")
+            let imported = AppProject(id: "imported", name: "Imported", hostname: "other.example.com", directory: "/different", port: 3000, command: "", localDomain: "other.test")
+            let summary = store.applyMindImport(.init(sourceDirectory: directory, cloudflareSettings: defaults.cloudflareSettings,
+                                                       projects: [imported], tunnelRoutes: [], warnings: []))
+            check(summary.importedProjects == 0 && summary.message.contains("Portal") && openStore(directory).appProjects.count == 1,
+                  "imports cannot replace a saved port with another project")
+            let linked = TunnelRoute(kind: .app, subdomain: "public", publicDomain: "example.com", localDomain: project.hostname,
+                                     originPort: 3000, linkedProjectID: project.id, linkMode: .linked)
+            let manual = TunnelRoute(kind: .app, subdomain: "app", publicDomain: "example.com", localDomain: "manual.example.com",
+                                     originPort: 9999, linkMode: .manual)
+            check(store.replaceTunnelRoutes([linked, manual]), "both kinds of routes saved")
+            project.port = 4123
+            check(store.updateProject(project), "linked project port changed")
+            let reopened = openStore(directory)
+            let active = renderer.resolvedRoutes(routes: reopened.tunnelRoutes, sites: [], projects: reopened.appProjects)
+            check(active.first(where: { $0.hostname == linked.publicHostname })?.service == "http://localhost:4123", "linked origin follows project")
+            check(active.first(where: { $0.hostname == manual.publicHostname })?.httpHostHeader == manual.localDomain,
+                  "explicit manual origin survives a matching project hostname")
+            check(reopened.deleteProject(id: project.id), "remove project")
+            _ = reopened.addProject(name: "Other", hostname: project.hostname, directory: directory.path, port: 3000, command: "")
+            let final = openStore(directory)
+            check(final.tunnelRoute(forHostname: linked.publicHostname)?.active == false, "deleting an owner disables its public hostname durably")
+            let routes = renderer.resolvedRoutes(routes: final.tunnelRoutes, sites: [], projects: final.appProjects)
+            check(routes.count == 1 && routes.first?.service == "http://localhost:9999", "reusing the old port cannot reconnect the removed route")
+        }
+
+        do {
+            let directory = root.appendingPathComponent("rename")
+            let store = openStore(directory)
+            var site = store.addSite(name: "Shop", domain: "shop.test", rootPath: directory.path, documentRoot: ".")
+            let route = TunnelRoute(kind: .php, subdomain: "shop", publicDomain: "example.com", localDomain: site.domain,
+                                    originPort: 443, linkedSiteDomain: site.domain, linkMode: .linked)
+            check(store.addTunnelRoute(route), "saved linked site route")
+            let sites = directory.appendingPathComponent("sites.json")
+            let tunnels = directory.appendingPathComponent("tunnels.json")
+            let saved = directory.appendingPathComponent("saved.json")
+            let original = try Data(contentsOf: sites)
+            site.domain = "new.test"
+            for blocked in [sites, tunnels] {
+                try fm.moveItem(at: blocked, to: saved)
+                try fm.createDirectory(at: blocked, withIntermediateDirectories: false)
+                check(!store.updateSite(site), "rename fails if \(blocked.lastPathComponent) cannot be saved")
+                check(store.sites.first?.domain == "shop.test" && store.tunnelRoutes.first?.localDomain == "shop.test", "rename failure keeps both models")
+                try fm.removeItem(at: blocked)
+                try fm.moveItem(at: saved, to: blocked)
+                check(try Data(contentsOf: sites) == original, "site bytes survive failed rename")
+                check(openStore(directory).tunnelRoutes.first?.linkedSiteDomain == "shop.test", "original link survives reopening")
+            }
+            check(store.updateSite(site) && store.tunnelConfigurationError == nil, "successful retry clears failed save")
+            check(openStore(directory).tunnelRoutes.first?.localDomain == "new.test", "renamed host header persists")
+            check(store.deleteSite(id: site.id) && openStore(directory).tunnelRoutes.first?.active == false, "deleted site disables its tunnel")
+        } catch { check(false, "linked rename fixtures: \(error)") }
+
+        do {
+            let directory = root.appendingPathComponent("partial")
+            let valid = openStore(directory)
+            _ = valid.addSite(name: "Shop", domain: "shop.test", rootPath: directory.path, documentRoot: ".")
+            let route = #"{"kind":"php","subdomain":"public","publicDomain":"example.com","localDomain":"shop.test"}"#
+            let partial = Data("[\(route),{}]".utf8)
+            let tunnels = directory.appendingPathComponent("tunnels.json")
+            try partial.write(to: tunnels)
+            let names = try fm.contentsOfDirectory(atPath: directory.path).sorted()
+            let diagnostic = openStore(directory, readOnly: true)
+            check(diagnostic.tunnelConfigurationError != nil, "diagnostics identify partial input")
+            check(try fm.contentsOfDirectory(atPath: directory.path).sorted() == names, "diagnostics do not even add backups")
+            let store = openStore(directory)
+            check(store.skippedRecords[.tunnelRoutes] == [2] && store.tunnelRoutes.count == 1, "reports the invalid position, counting from one")
+            check(!store.replaceTunnelRoutes([]) && store.caddyConfigurationError == nil, "protect partial tunnel input without blocking Caddy")
+            var calls = 0
+            let controller = ProcessController(applyTunnel: { _, _, _, _, _, _ in calls += 1; return "unexpected" })
+            controller.applyTunnels(store: store, push: true)
+            await Task.yield()
+            check(calls == 0 && controller.cloudflaredError?.contains("tunnels.json") == true, "partial input cannot be published")
+            check(openStore(directory).skippedRecords[.tunnelRoutes] == [2], "partial status persists on reopen")
+            check(try Data(contentsOf: tunnels) == partial, "no automatic link rewrite of incomplete data")
+            let backup = store.storageBackups[.tunnelRoutes]
+            try Data("[]".utf8).write(to: tunnels)
+            do { try store.recoverRecords(.tunnelRoutes); check(false, "must not overwrite an external repair") }
+            catch { check(try Data(contentsOf: tunnels) == Data("[]".utf8), "respects external repair") }
+            try partial.write(to: tunnels)
+            try store.recoverRecords(.tunnelRoutes)
+            check(store.tunnelConfigurationError == nil && openStore(directory).tunnelRoutes.first?.linkedSiteDomain == "shop.test", "explicitly accepting the subset unlocks link reconciliation")
+            check(try backup.map { try Data(contentsOf: $0) } == partial, "recovery retains an untouched original")
+            let good = directory.appendingPathComponent("good.json")
+            try fm.copyItem(at: tunnels, to: good)
+            try Data("{".utf8).write(to: tunnels)
+            let damaged = openStore(directory)
+            do { try damaged.recoverRecords(.tunnelRoutes, from: tunnels); check(false, "must reject unreadable replacement") }
+            catch { check(damaged.unreadableFiles.contains(.tunnelRoutes), "failed restore leaves protection in place") }
+            try damaged.recoverRecords(.tunnelRoutes, from: good)
+            check(damaged.tunnelConfigurationError == nil && openStore(directory).tunnelRoutes.count == 1, "complete backup restores unreadable input")
+        } catch { check(false, "partial restore fixtures: \(error)") }
+
+        do {
+            var hooks = ProcessController.SystemHooks()
+            var states = [Bool]()
+            var probes = 0
+            hooks.isCaddyRunning = { probes += 1; return true }
+            hooks.applyCaddy = { _, _, _, running in states.append(running); return "Done" }
+            let controller = ProcessController(hooks: hooks)
+            controller.applyCaddy(settings: defaults, sites: [], projects: [])
+            for _ in 0..<100 where states.isEmpty { await Task.yield() }
+            controller.applyCaddy(settings: defaults, sites: [], projects: [])
+            await Task.yield()
+            check(states == [false] && probes == 0, "automatic requests still skip unchanged input")
+            controller.applyCaddy(settings: defaults, sites: [], projects: [], force: true)
+            for _ in 0..<100 where states.count < 2 { await Task.yield() }
+            check(states == [false, true] && probes == 1 && controller.frankenphpRunning, "Apply rechecks and reloads an unchanged configuration after an external start")
+        }
+
         // Saving unchanged content keeps the backup of the real previous version.
         do {
             let file = root.appendingPathComponent("editor/editable.conf").path
@@ -113,6 +233,54 @@ enum StorageApplyTests {
             check(!stagedOverride.isEmpty && !stagedOverride.contains("import \(config)/snippets/"), "the staged snippets directory is used")
             check(try String(contentsOfFile: override, encoding: .utf8) == edited, "a validated support file is saved")
         } catch { check(false, "staged validation fixtures: \(error)") }
+        do {
+            let config = root.appendingPathComponent("etc")
+            let path = config.appendingPathComponent("overrides/custom.caddy").path
+            let before = try String(contentsOfFile: path, encoding: .utf8)
+            let settings = AppSettings(runtimePaths: defaults.runtimePaths, caddyConfigDirectory: config.path)
+            let validator = ConfigurationService(command: { _, _ in
+                try? "external".write(toFile: path, atomically: true, encoding: .utf8)
+                return .init(status: 0, output: "")
+            }, reload: { _ in })
+            do {
+                _ = try await validator.saveCaddySupport(content: "draft", path: path, settings: settings, running: false, baseline: .init(before))
+                check(false, "a concurrent edit during validation must stop the save")
+            } catch {
+                check(try String(contentsOfFile: path, encoding: .utf8) == "external", "validation never overwrites a concurrent edit")
+            }
+            do {
+                try await validator.save(content: "new", path: path, baseline: .init("external"), apply: { _ in
+                    try "concurrent".write(toFile: path, atomically: true, encoding: .utf8)
+                    throw ConfigurationFailure("rejected")
+                })
+                check(false, "a failed reload must surface")
+            } catch {
+                check(try String(contentsOfFile: path, encoding: .utf8) == "concurrent", "rollback never overwrites a later edit")
+            }
+            let yaml = config.appendingPathComponent("tunnel.yml").path
+            try "old".write(toFile: yaml, atomically: true, encoding: .utf8)
+            var local = settings
+            local.cloudflareSettings = CloudflareSettings(tunnelName: "new", configPath: yaml, credentialsFilePath: config.appendingPathComponent("creds.json").path)
+            let service = ConfigurationService(command: { _, _ in .init(status: 0, output: "") }, reload: { _ in })
+            var coldStarts = 0
+            do {
+                _ = try await service.applyTunnel(settings: local, routes: [], sites: [], projects: [], running: true, push: false,
+                    restart: { coldStarts += 1; throw ConfigurationFailure("failed start") })
+                check(false, "connector failure should surface")
+            } catch {
+                check(coldStarts == 1, "a failed start never retries the rejected launch arguments as recovery")
+            }
+            var steps = [String]()
+            do {
+                _ = try await service.applyTunnel(settings: local, routes: [], sites: [], projects: [], running: true, push: true,
+                    restart: { steps.append("restart"); throw ConfigurationFailure("failed start") },
+                    recoverConnector: { steps.append(try String(contentsOfFile: yaml, encoding: .utf8)) },
+                    pushConfiguration: { steps.append("publish") })
+                check(false, "failed connector start must surface")
+            } catch {
+                check(steps == ["restart", "old"], "restores the YAML before recovering the connector, with no publication")
+            }
+        } catch { check(false, "configuration recovery fixtures: \(error)") }
         return (passed, failed)
     }
 }

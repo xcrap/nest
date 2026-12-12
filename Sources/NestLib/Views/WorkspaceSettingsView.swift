@@ -12,35 +12,31 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 public struct WorkspaceSettingsView: View {
     @State private var selection: SettingsTab = .environment
 
-    private let orderedTabs: [SettingsTab] = [
-        .environment,
-        .runtimePaths,
-        .configuration,
-        .cloudflare
-    ]
+    @Environment(\.workspaceLayout) private var layout
+    @AppStorage("workspaceAppearance") private var appearance = "system"
 
     public init() {}
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Picker("Settings section", selection: $selection) {
-                    ForEach(orderedTabs) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
+            WorkspaceHeading(title: "Settings") {
+                Menu {
+                    Picker("Appearance", selection: $appearance) {
+                        Text("Follow System").tag("system")
+                        Text("Light").tag("light")
+                        Text("Dark").tag("dark")
+                    }.pickerStyle(.inline)
+                } label: {
+                    Label("Appearance", systemImage: "circle.lefthalf.filled")
+                        .foregroundStyle(Color.workspaceSecondary)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 400)
-                .environment(\.layoutDirection, .leftToRight)
-
-                Spacer()
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.bar)
-
-            Divider()
+            WorkspaceTabs(selection: $selection)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, layout.inset)
+                .padding(.bottom, layout.short ? 6 : 12)
 
             Group {
                 switch selection {

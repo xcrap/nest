@@ -14,11 +14,22 @@ public enum PortInspector {
     /// Listeners on the given ports and the processes listening on them, from a single `lsof`
     /// call scoped to those ports (`-iTCP:p1,p2,…`) instead of every socket on the Mac.
     public static func listeningSockets(ports: [Int]) -> [Int: Set<Int32>] {
+        (try? checkedListeningSockets(ports: ports)) ?? [:]
+    }
+
+    /// A failed probe must not turn every port into an available project port.
+    public static func checkedListeningSockets(
+        ports: [Int],
+        capture: ([String]) -> CommandResult = { SystemProcess.capture("/usr/sbin/lsof", arguments: $0, timeout: 3) }
+    ) throws -> [Int: Set<Int32>] {
         guard let selector = tcpSelector(ports: ports) else { return [:] }
-        let result = SystemProcess.capture("/usr/sbin/lsof", arguments: ["-nP", selector, "-sTCP:LISTEN", "-F", "pn"])
-        // lsof exits 1 when nothing matches.
-        guard result.status == 0 || result.status == 1 else { return [:] }
-        return parseListeningSockets(result.output)
+        let result = capture(["-nP", selector, "-sTCP:LISTEN", "-F", "pn"])
+        let sockets = parseListeningSockets(result.output)
+        // lsof exits 1 for an empty selection as well as some partial matches.
+        guard result.status == 0 || (result.status == 1 && (result.output.isEmpty || !sockets.isEmpty)) else {
+            throw ConfigurationFailure("Could not check listening ports. Try again.")
+        }
+        return sockets
     }
 
     /// nil when no port is valid: an empty list must never widen to every port.

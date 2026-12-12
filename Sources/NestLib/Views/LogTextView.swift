@@ -247,8 +247,8 @@ final class LogContainerView: NSView {
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = .textBackgroundColor
+        scrollView.drawsBackground = false
+        scrollView.backgroundColor = .clear
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         scrollView.setContentHuggingPriority(.defaultLow, for: .vertical)
@@ -263,8 +263,8 @@ final class LogContainerView: NSView {
         textView.usesFontPanel = false
         textView.usesFindBar = true
         textView.isIncrementalSearchingEnabled = true
-        textView.drawsBackground = true
-        textView.backgroundColor = .textBackgroundColor
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
         textView.textColor = .textColor
         textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         textView.textContainerInset = NSSize(width: 12, height: 12)

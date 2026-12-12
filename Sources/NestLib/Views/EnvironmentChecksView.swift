@@ -15,8 +15,9 @@ public struct EnvironmentChecksView: View {
     /// explicit Recheck or a state change Nest caused always runs.
     static let automaticRecheckInterval: TimeInterval = 30
 
-    @EnvironmentObject var store: SiteStore
-    @EnvironmentObject var processController: ProcessController
+    @Environment(\.workspaceLayout) private var layout
+    @EnvironmentObject private var store: SiteStore
+    @EnvironmentObject private var processController: ProcessController
     @State private var checkTask: Task<Void, Never>?
     @State private var delayedRecheck: Task<Void, Never>?
     @State private var recheckRequested = false
@@ -34,123 +35,68 @@ public struct EnvironmentChecksView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(spacing: 12) {
-                HStack(spacing: 8) {
-                    Spacer()
-                    if isChecking {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Checking…")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { runChecks(force: true) }
-                    } label: {
-                        Label("Recheck", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isChecking)
-                }
-
-                sectionCard(title: "Services", icon: "play.circle.fill", color: .green) {
-                    VStack(spacing: 4) {
-                        serviceControl(
-                            name: "FrankenPHP", icon: "bolt.fill",
-                            running: processController.frankenphpRunning,
-                            error: processController.frankenphpError,
-                            onStart: { startFrankenPHP() },
-                            onStop: { processController.stopFrankenPHP() }
-                        )
-                        serviceControl(
-                            name: "Cloudflared", icon: "network",
-                            running: processController.cloudflaredRunning,
-                            error: processController.cloudflaredError,
-                            onStart: { startCloudflared() },
-                            onStop: { processController.stopCloudflared() }
-                        )
-                        serviceControl(
-                            name: "MariaDB", icon: "cylinder.fill",
-                            running: processController.mariadbRunning,
-                            error: processController.mariadbError,
-                            onStart: { startMariaDB() },
-                            onStop: { processController.stopMariaDB() }
-                        )
-                    }
-                }
-
-                sectionCard(title: "Runtime Binaries", icon: "wrench.and.screwdriver.fill", color: .purple) {
-                    ForEach(optionalRuntimeIssues, id: \.self) { issue in
-                        Label(issue, systemImage: "info.circle")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    if runtimeIssues.isEmpty {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                            Text("All runtime paths are valid.")
-                                .font(.callout)
-                            Spacer()
-                        }
-                        .padding(.vertical, 4)
-                    } else {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(runtimeIssues, id: \.self) { issue in
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.orange)
-                                        .font(.callout)
-                                    Text(issue)
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-                }
-
+            VStack(alignment: .leading, spacing: 22) {
                 if !store.persistenceErrors.isEmpty {
-                    sectionCard(title: "Storage", icon: "externaldrive.badge.exclamationmark", color: .orange) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(store.persistenceErrors, id: \.self) { issue in
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.orange)
-                                        .font(.callout)
-                                    Text(issue)
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                }
+                    WorkspaceSettingsGroup("Storage") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(storageFiles, id: \.self) { file in
+                                StorageRecoveryRow(file: file)
+                            }
+                            if storageFiles.isEmpty {
+                                storageMessages
+                            } else {
+                                DisclosureGroup("Storage details") { storageMessages.padding(.top, 8) }
                             }
                         }
+                        .padding(.top, 14)
                     }
                 }
+                WorkspaceSettingsGroup("Services") {
+                    EnvironmentServiceRow(
+                        name: "FrankenPHP", icon: "bolt",
+                        running: processController.frankenphpRunning,
+                        error: processController.frankenphpError,
+                        onStart: startFrankenPHP, onStop: processController.stopFrankenPHP
+                    )
+                    Color.workspaceLine.frame(height: 1)
+                    EnvironmentServiceRow(
+                        name: "Cloudflared", icon: "network",
+                        running: processController.cloudflaredRunning,
+                        error: processController.cloudflaredError,
+                        onStart: startCloudflared, onStop: processController.stopCloudflared
+                    )
+                    Color.workspaceLine.frame(height: 1)
+                    EnvironmentServiceRow(
+                        name: "MariaDB", icon: "cylinder",
+                        running: processController.mariadbRunning,
+                        error: processController.mariadbError,
+                        onStart: startMariaDB, onStop: processController.stopMariaDB
+                    )
+                }
+                .disabled(AppSettings.reviewDirectory != nil)
 
-                sectionCard(title: "System Prerequisites", icon: "shield.checkered", color: .blue) {
-                    VStack(spacing: 4) {
-                        if checks.isEmpty {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Checking system prerequisites…")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            .padding(.vertical, 4)
-                        }
+                WorkspaceSettingsGroup("System checks", actions: {
+                    if isChecking { ProgressView().controlSize(.small).accessibilityLabel("Checking system prerequisites") }
+                    Button("Recheck", systemImage: "arrow.clockwise") { runChecks(force: true) }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .disabled(isChecking || AppSettings.reviewDirectory != nil)
+                }) {
+                    runtimeSummary
+                    if AppSettings.reviewDirectory != nil {
+                        Text("Live system checks are off in preview mode.")
+                            .foregroundStyle(Color.workspaceSecondary)
+                            .padding(.vertical, 12)
+                    } else {
                         ForEach(checks) { check in
                             prerequisiteRow(check)
                         }
                     }
-                    .opacity(isChecking && !checks.isEmpty ? 0.6 : 1)
                 }
             }
-            .padding(16)
+            .padding(.horizontal, layout.inset)
+            .padding(.vertical, layout.short ? 16 : 22)
         }
+        .background(Color.workspaceSurface)
         .onAppear { runChecks(force: false) }
         .onDisappear {
             checkTask?.cancel()
@@ -174,149 +120,122 @@ public struct EnvironmentChecksView: View {
 
     // MARK: - Components
 
-    private func sectionCard(title: String, icon: String, color: Color, @ViewBuilder content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.callout)
-                    .foregroundStyle(color)
-                    .frame(width: 20, height: 20)
-                    .background(color.opacity(0.1), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
-                Text(title)
-                    .font(.callout)
-                    .fontWeight(.semibold)
+    private var storageMessages: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(store.persistenceErrors, id: \.self) { issue in
+                Label {
+                    Text(issue).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
             }
-            content()
         }
-        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
     }
 
-    private func serviceControl(
-        name: String, icon: String, running: Bool, error: String?,
-        onStart: @escaping () -> Void, onStop: @escaping () -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.callout)
-                    .foregroundStyle(running ? .green : .secondary)
-                    .frame(width: 16)
-
-                Text(name)
-                    .font(.callout)
-                    .fontWeight(.medium)
-
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(running ? Color.green : Color.secondary.opacity(0.2))
-                        .frame(width: 6, height: 6)
-                    Text(running ? "Running" : "Stopped")
-                        .font(.callout)
-                        .foregroundStyle(running ? .green : .secondary)
+    private var runtimeSummary: some View {
+        let required = runtimeIssues
+        let optional = optionalRuntimeIssues
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Image(systemName: required.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(required.isEmpty ? Color.workspaceGreen : .orange)
+                .frame(width: 20)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Runtime binaries").font(.system(size: 14, weight: .medium))
+                if required.isEmpty {
+                    Text(optional.isEmpty ? "All runtime paths are valid." : "All configured binaries are valid.")
+                        .foregroundStyle(Color.workspaceSecondary)
                 }
-
-                Spacer()
-
-                Button(running ? "Stop" : "Start") {
-                    if running { onStop() } else { onStart() }
+                if !required.isEmpty || !optional.isEmpty {
+                    WorkspacePathIssues(required: required, optional: optional)
                 }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
-                .tint(running ? .red : .green)
-                .disabled(processController.isServiceBusy(name))
-            }
-            if let error {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(.leading, 26)
             }
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 14)
     }
 
     private func prerequisiteRow(_ check: PrerequisiteChecker.CheckResult) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
+            Color.workspaceLine.frame(height: 1)
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Image(systemName: icon(for: check))
                     .foregroundStyle(color(for: check))
-                    .font(.callout)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(check.name)
-                        .font(.callout)
-                        .fontWeight(.medium)
-                    Text(check.detail)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if check.action != .none {
-                    actionButton(for: check.action)
-                }
-                // Repair/Uninstall only make sense once the helper is registered; the check's own
-                // action already offers Repair when the redirect is broken.
-                if check.id == .pfAnchor, [.enabled, .requiresApproval].contains(helperStatus) {
-                    if helperStatus == .enabled, check.action != .repairPFHelper {
-                        Button("Repair") { repairPFHelper() }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                    }
-                    Button("Uninstall…") { confirmUninstall = true }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-                // Without the helper, Nest repairs PF with an administrator prompt and stops asking
-                // after one is declined or fails; this is the explicit way to ask again.
-                if check.id == .pfAnchor, !check.passed, helperStatus != .enabled, processController.frankenphpRunning {
-                    Button("Retry Repair") { retryPortRedirectRepair() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("Ask for an administrator password to reload the port redirect rules")
-                }
-            }
-            if !check.passed && !check.fixHint.isEmpty {
-                Text(check.fixHint)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-                    .padding(.leading, 24)
-            }
-            if !check.fixCommands.isEmpty {
+                    .font(.system(size: 15))
+                    .frame(width: 20)
+                    .accessibilityLabel(check.passed ? "Passed" : check.severity.rawValue.capitalized)
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(check.fixCommands, id: \.self) { command in
-                        HStack(spacing: 8) {
-                            Text(command)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .lineLimit(2)
-                            Spacer()
-                            Button {
-                                copy(command)
-                            } label: {
-                                Label("Copy", systemImage: "doc.on.doc")
-                            }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .help("Copy command")
+                    Text(check.name).font(.system(size: 14, weight: .medium))
+                    Text(check.detail).foregroundStyle(Color.workspaceSecondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !check.fixCommands.isEmpty || (!check.passed && !check.fixHint.isEmpty) {
+                        DisclosureGroup("Setup instructions") {
+                            instructions(check)
+                                .padding(.top, 8)
                         }
+                        .padding(.top, 4)
+                    }
+                    if check.id == .pfAnchor {
+                        helperActions(check)
+                        if let helperMessage {
+                            Text(helperMessage).textSelection(.enabled)
+                                .foregroundStyle(Color.workspaceSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if check.action != .none {
+                        actionButton(for: check.action).buttonStyle(WorkspaceButtonStyle())
                     }
                 }
-                .padding(.leading, 24)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let helperMessage, check.id == .pfAnchor {
-                Text(helperMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 24)
+            .padding(.vertical, 14)
+        }
+    }
+
+    private func instructions(_ check: PrerequisiteChecker.CheckResult) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !check.passed && !check.fixHint.isEmpty && !check.fixCommands.contains(check.fixHint) {
+                Text(check.fixHint)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(check.fixCommands, id: \.self) { command in
+                HStack(alignment: .top, spacing: 8) {
+                    Text(command)
+                        .font(.system(size: 13, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 5)
+                    WorkspaceIconButton(title: "Copy command", icon: "doc.on.doc") { copy(command) }
+                }
             }
         }
-        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.workspaceControl, in: .rect(cornerRadius: 9))
+    }
+
+    private func helperActions(_ check: PrerequisiteChecker.CheckResult) -> some View {
+        HStack(spacing: 8) {
+            actionButton(for: check.action)
+            // Once installed, the helper can be repaired even if the last check passed.
+            if [.enabled, .requiresApproval].contains(helperStatus) {
+                if helperStatus == .enabled, check.action != .repairPFHelper {
+                    Button("Repair") { repairPFHelper() }
+                }
+                if check.action != .uninstallPFHelper {
+                    Button("Uninstall…") { confirmUninstall = true }
+                }
+            }
+            if !check.passed, helperStatus != .enabled, processController.frankenphpRunning {
+                Button("Retry Repair") { retryPortRedirectRepair() }
+                    .help("Ask for an administrator password to reload the port redirect rules")
+            }
+        }
+        .buttonStyle(WorkspaceButtonStyle())
     }
 
     private func icon(for check: PrerequisiteChecker.CheckResult) -> String {
@@ -329,9 +248,9 @@ public struct EnvironmentChecksView: View {
     }
 
     private func color(for check: PrerequisiteChecker.CheckResult) -> Color {
-        if check.passed { return .green }
+        if check.passed { return .workspaceGreen }
         switch check.severity {
-        case .info: return .blue
+        case .info: return .workspaceAccent
         case .warning: return .orange
         case .error: return .red
         }
@@ -342,20 +261,12 @@ public struct EnvironmentChecksView: View {
         switch action {
         case .installPFHelper:
             Button("Install Helper") { installPFHelper() }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
         case .repairPFHelper:
             Button("Repair") { repairPFHelper() }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
         case .uninstallPFHelper:
             Button("Uninstall…") { confirmUninstall = true }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
         case .openPFHelperSettings:
             Button("Open Settings") { PFHelperManager.openLoginItemsSettings() }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
         case .none:
             EmptyView()
         }
@@ -363,10 +274,17 @@ public struct EnvironmentChecksView: View {
 
     // MARK: - Actions
 
+    private var storageFiles: [StoreFile] {
+        let files = StoreFile.allCases.filter { store.storageBackups[$0] != nil }
+        let damaged = store.unreadableFiles.union(store.skippedRecords.keys)
+        return files.filter { damaged.contains($0) } + files.filter { !damaged.contains($0) }
+    }
+
     /// Checks launch several processes (dig, curl, pgrep, security), so automatic triggers reuse a
     /// recent result. A request while a run is in flight schedules one follow-up run instead of
     /// stacking another.
     private func runChecks(force: Bool) {
+        guard AppSettings.reviewDirectory == nil else { return }
         if !force, let completedAt = EnvironmentCheckCache.completedAt, !checks.isEmpty,
            Date().timeIntervalSince(completedAt) < Self.automaticRecheckInterval {
             return
@@ -471,4 +389,51 @@ public struct EnvironmentChecksView: View {
         processController.applyTunnels(store: store, start: true)
     }
 
+}
+
+private struct EnvironmentServiceRow: View {
+    @EnvironmentObject private var controller: ProcessController
+    @Environment(\.workspaceLayout) private var layout
+    let name: String
+    let icon: String
+    let running: Bool
+    let error: String?
+    let onStart: () -> Void
+    let onStop: () -> Void
+
+    var body: some View {
+        let busy = controller.isServiceBusy(name)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Color.workspaceSecondary)
+                    .frame(width: 29, height: 29)
+                    .background(Color.workspaceControl, in: .rect(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                Text(name).font(.system(size: 14, weight: .medium))
+                Spacer()
+                HStack(spacing: 9) {
+                    WorkspaceStatusDot(running: running)
+                    Text(running ? "Running" : "Stopped")
+                        .foregroundStyle(running ? Color.workspaceGreen : .workspaceSecondary)
+                }
+                .frame(width: 90, alignment: .leading)
+                Button(action: running ? onStop : onStart) {
+                    Text(busy ? "Wait…" : (running ? "Stop" : "Start")).frame(width: 46)
+                }
+                .buttonStyle(WorkspaceButtonStyle())
+                .disabled(busy)
+                .accessibilityLabel(busy ? "\(name) is busy" : "\(running ? "Stop" : "Start") \(name)")
+            }
+            if let error {
+                Text(error)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(.red)
+                    .padding(.leading, 41)
+            }
+        }
+        .padding(.vertical, layout.short ? 11 : 14)
+    }
 }

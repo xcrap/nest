@@ -101,6 +101,8 @@ public struct ProjectLifecycleService {
     }
 
     public func start(_ plan: ProjectLaunchPlan, timeout: TimeInterval = 12) -> ProjectRuntimeState {
+        // Existing records may predate validation in the form. They can still be stopped.
+        if let issue = plan.portIssue { return .init(running: false, error: issue) }
         let initial = state(plan)
         guard initial.error == nil, !initial.running else { return initial }
         let result = startAgent(plan.definition)

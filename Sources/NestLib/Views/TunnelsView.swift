@@ -4,21 +4,51 @@ public struct TunnelsView: View {
     @EnvironmentObject private var store: SiteStore
     @EnvironmentObject private var processController: ProcessController
 
-    @State private var editingRoute: TunnelRoute?
-    @State private var showAddSheet = false
+    private enum Sheet: Identifiable {
+        case form(TunnelFormMode), explain(TunnelRoute)
+
+        var id: String {
+            switch self {
+            case .form(let mode): "form:" + mode.id
+            case .explain(let route): "explain:" + route.id
+            }
+        }
+    }
+
+    @State private var sheet: Sheet?
     @State private var routePendingDeletion: TunnelRoute?
     @State private var searchText = ""
+    @State private var filter = "All"
+    @Environment(\.workspaceLayout) private var layout
 
     public init() {}
 
+    private func origin(_ route: TunnelRoute) -> ResolvedTunnelRoute? {
+        TunnelConfigRenderer(settings: store.settings.cloudflareSettings)
+            .destination(for: route, sites: store.sites, projects: store.appProjects)
+    }
+
+    private func owner(_ route: TunnelRoute) -> String {
+        if let project = store.project(id: route.linkedProjectID) { return project.name }
+        if let domain = route.linkedSiteDomain, let site = store.site(forDomain: domain) { return site.name }
+        return "Manual"
+    }
+
+    private func documentRoot(_ route: TunnelRoute) -> String? {
+        if let project = store.project(id: route.linkedProjectID) {
+            return (project.directory as NSString).appendingPathComponent("public")
+        }
+        return route.linkedSiteDomain.flatMap { store.site(forDomain: $0)?.resolvedDocumentRoot }
+    }
+
     private var filteredRoutes: [TunnelRoute] {
-        let sorted = store.tunnelRoutes.sorted { $0.publicHostname.localizedCaseInsensitiveCompare($1.publicHostname) == .orderedAscending }
+        let sorted = store.tunnelRoutes.filter { filter == "All" || $0.active == (filter == "Enabled") }.sorted { $0.publicHostname.localizedCaseInsensitiveCompare($1.publicHostname) == .orderedAscending }
         if searchText.isEmpty { return sorted }
         let q = searchText.lowercased()
         return sorted.filter {
-            $0.publicHostname.lowercased().contains(q)
-            || $0.localDomain.lowercased().contains(q)
-            || $0.subdomain.lowercased().contains(q)
+            let destination = origin($0)
+            return [$0.publicHostname, owner($0), destination?.service ?? "", destination?.httpHostHeader ?? ""]
+                .contains { $0.localizedCaseInsensitiveContains(q) }
         }
     }
 
@@ -28,25 +58,8 @@ public struct TunnelsView: View {
 
     public var body: some View {
         let routes = filteredRoutes
-        let lastID = routes.last?.id
         VStack(spacing: 0) {
             toolbar
-            Divider()
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(processController.tunnelApplyState.label).font(.callout).textSelection(.enabled)
-                    Text("Changes sync automatically when saved.").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if case .applied = processController.tunnelApplyState {
-                    Button("Check All") { for route in store.tunnelRoutes where route.active { processController.checkRoute(route) } }
-                } else {
-                    Button("Sync Now") {
-                        processController.applyTunnels(store: store,
-                            push: store.settings.cloudflareSettings.hasAPIConfiguration, start: store.tunnelRoutes.contains(where: \.active))
-                    }.disabled(processController.isServiceBusy("Cloudflared") || store.lastSaveError != nil)
-                }
-            }.padding(12)
             if processController.needsDNSRefresh || processController.refreshingDNS || processController.dnsRefreshError != nil {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -60,47 +73,58 @@ public struct TunnelsView: View {
                     }.disabled(processController.refreshingDNS)
                 }.padding(12).background(Color.orange.opacity(0.08))
             }
-            Divider()
 
-            if store.tunnelRoutes.isEmpty {
-                emptyState
-            } else if routes.isEmpty {
-                ContentUnavailableView.search(text: searchText)
-            } else {
-                let cloudflaredBusy = processController.isServiceBusy("Cloudflared")
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(routes) { route in
-                            // Rows get plain values and are Equatable, so "Check All" re-renders
-                            // only the row whose health changed instead of every row per update.
-                            TunnelRouteRow(
-                                route: route,
-                                health: processController.routeHealth[route.id],
-                                cloudflaredBusy: cloudflaredBusy,
-                                onSetActive: { setActive(route, $0) },
-                                onCheck: { processController.checkRoute(route) },
-                                onEdit: { editingRoute = route },
-                                onDelete: { routePendingDeletion = route }
-                            )
-                            .equatable()
-                            if route.id != lastID {
-                                Divider().padding(.leading, 36)
+            VStack(spacing: 0) {
+                if store.tunnelRoutes.isEmpty {
+                    emptyState
+                } else if routes.isEmpty {
+                    if searchText.isEmpty {
+                        ContentUnavailableView("No \(filter.lowercased()) routes", systemImage: "network")
+                    } else {
+                        ContentUnavailableView.search(text: searchText)
+                    }
+                } else {
+                    let cloudflaredBusy = processController.isServiceBusy("Cloudflared")
+                    WorkspaceColumns(primary: "Public hostname", secondary: "Destination")
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(routes) { route in
+                                // Rows get plain values and are Equatable, so "Check All" re-renders
+                                // only the row whose health changed instead of every row per update.
+                                TunnelRouteRow(
+                                    route: route,
+                                    origin: origin(route),
+                                    owner: owner(route),
+                                    documentRoot: documentRoot(route),
+                                    health: processController.routeHealth[route.id],
+                                    cloudflaredBusy: cloudflaredBusy,
+                                    onSetActive: { setActive(route, $0) },
+                                    onCheck: { processController.checkRoute(route) },
+                                    onExplain: { sheet = .explain(route) },
+                                    onEdit: { sheet = .form(.edit(route)) },
+                                    onDelete: { routePendingDeletion = route }
+                                )
+                                .equatable()
                             }
                         }
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            tunnelStatus
         }
-        .sheet(isPresented: $showAddSheet) {
-            TunnelFormSheet(mode: .add)
+        .allowsHitTesting(sheet == nil)
+        .sheet(item: $sheet) { item in
+            switch item {
+            case .form(let mode): TunnelFormSheet(mode: mode)
+            case .explain(let route): RouteExplanationView(hostname: route.publicHostname)
+            }
         }
         .task {
+            guard AppSettings.reviewDirectory == nil else { return }
             for route in store.tunnelRoutes where route.active && processController.routeHealth[route.id] == nil {
                 processController.checkRoute(route)
             }
-        }
-        .sheet(item: $editingRoute) { route in
-            TunnelFormSheet(mode: .edit(route))
         }
         .alert(
             "Delete Tunnel Route?",
@@ -134,70 +158,51 @@ public struct TunnelsView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                    .font(.callout)
-                    .accessibilityHidden(true)
-                TextField("Filter...", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .accessibilityLabel("Filter routes")
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Label("Clear Filter", systemImage: "xmark.circle.fill")
-                            .labelStyle(.iconOnly)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
+        VStack(spacing: 0) {
+            WorkspaceHeading(title: "Tunnels", summary: "\(activeCount) of \(store.tunnelRoutes.count) enabled") {
+                WorkspaceSearch(placeholder: "Search tunnels", text: $searchText)
+                Button("Add Route", systemImage: "plus") { sheet = .form(.add) }
+                    .buttonStyle(WorkspaceButtonStyle(primary: true))
+                    .keyboardShortcut("n", modifiers: .command)
+            }
+            HStack(spacing: 12) {
+                WorkspaceTabs(options: ["All", "Enabled", "Disabled"], selection: $filter)
+                Spacer(minLength: 0)
+                if store.settings.cloudflareSettings.hasAPIConfiguration {
+                    Button("Preview Sync", systemImage: "eye") { processController.previewTunnels(store: store) }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .disabled(processController.isServiceBusy("Cloudflared") || store.tunnelConfigurationError != nil)
                 }
+                WorkspaceIconButton(title: "Check all enabled routes", icon: "arrow.clockwise") {
+                    for route in store.tunnelRoutes where route.active { processController.checkRoute(route) }
+                }
+                .disabled(activeCount == 0 || AppSettings.reviewDirectory != nil)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-
-            Spacer()
-
-            Text("\(activeCount)/\(store.tunnelRoutes.count) enabled")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            Button {
-                showAddSheet = true
-            } label: {
-                Label("Add Route", systemImage: "plus")
-                    .labelStyle(.iconOnly)
-                    .font(.callout)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .keyboardShortcut("n", modifiers: .command)
-            .help("Add Route (Cmd+N)")
+            .padding(.horizontal, layout.inset)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
+    }
+
+    private var tunnelStatus: some View {
+        let api = store.settings.cloudflareSettings.hasAPIConfiguration
+        let state = processController.tunnelApplyState
+        let note = state == .pending ? "Previous routes may still be live. Sync to apply saved changes."
+            : api ? nil : "Changes apply to the local connector only."
+        return WorkspaceStatus(state: state, note: note) {
+            Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
+                processController.applyTunnels(store: store, push: api, start: activeCount > 0)
+            }
+            .disabled(processController.isServiceBusy("Cloudflared") || store.tunnelConfigurationError != nil || AppSettings.reviewDirectory != nil)
+        }
     }
 
     private var emptyState: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            VStack(spacing: 14) {
-                Image(systemName: "network")
-                    .font(.system(size: 36, weight: .light))
-                    .foregroundStyle(.quaternary)
-                Text("No tunnel routes yet")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Button("Add Route") { showAddSheet = true }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-            }
-            Spacer()
+        ContentUnavailableView {
+            Label("No tunnel routes yet", systemImage: "network")
+        } description: {
+            Text("Connect a public hostname to a local site or project.")
+        } actions: {
+            Button("Add Route") { sheet = .form(.add) }
+                .buttonStyle(WorkspaceButtonStyle())
         }
     }
 }
@@ -206,105 +211,74 @@ public struct TunnelsView: View {
 
 private struct TunnelRouteRow: View, Equatable {
     let route: TunnelRoute
+    let origin: ResolvedTunnelRoute?
+    let owner: String
+    let documentRoot: String?
     let health: RouteHealth?
     let cloudflaredBusy: Bool
     let onSetActive: (Bool) -> Void
     let onCheck: () -> Void
+    let onExplain: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
 
-    /// Row-local so hovering redraws one row, not the whole list.
-    @State private var isHovered = false
-    @State private var hoveredAction: String?
+    @Environment(\.workspaceLayout) private var layout
 
-    /// The closures only capture `route`, so comparing the values is enough.
     static func == (lhs: TunnelRouteRow, rhs: TunnelRouteRow) -> Bool {
-        lhs.route == rhs.route && lhs.health == rhs.health && lhs.cloudflaredBusy == rhs.cloudflaredBusy
+        lhs.route == rhs.route && lhs.origin == rhs.origin && lhs.owner == rhs.owner
+            && lhs.documentRoot == rhs.documentRoot && lhs.health == rhs.health && lhs.cloudflaredBusy == rhs.cloudflaredBusy
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Text(route.kind == .php ? "PHP" : "APP")
-                .font(.caption2)
-                .fontWeight(.semibold)
-                .frame(width: 32)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(badgeColor.opacity(0.12))
-                )
-                .foregroundStyle(badgeColor)
-
-            Text(route.publicHostname)
-                .font(.system(.callout, design: .monospaced))
-                .fontWeight(.medium)
-                .lineLimit(1)
-                .frame(width: 220, alignment: .leading)
-
-            Image(systemName: "arrow.right")
-                .font(.caption2)
-                .foregroundStyle(.quaternary)
-
-            Text(route.localDomain + ":" + String(route.originPort))
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+        WorkspaceRow {
+            HStack(spacing: 12) {
+                WorkspaceIdentity(name: route.publicHostname, subtitle: owner == "Manual" ? "Manual \(route.kind.rawValue.uppercased())" : owner,
+                                  iconName: owner == "Manual" ? route.publicHostname : owner, documentRoot: documentRoot)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(origin?.service ?? "Missing destination")
+                        .font(.system(size: 13)).monospacedDigit().lineLimit(1).truncationMode(.middle)
+                    Text("Host \(origin?.httpHostHeader ?? route.localDomain)")
+                        .font(.system(size: 12)).foregroundStyle(Color.workspaceSecondary).lineLimit(1).truncationMode(.middle)
+                    if let health {
+                        Text(health.label).font(.system(size: 12)).foregroundStyle(healthColor)
+                            .lineLimit(2).help(health.label)
+                    }
+                }
+                .help("\(owner)\n\(origin?.service ?? "Missing destination")\nHost \(origin?.httpHostHeader ?? route.localDomain)")
                 .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: layout.compact ? 1 : 6) {
+                    WorkspaceIconButton(title: "Explain Route for \(route.publicHostname)", icon: "info.circle", action: onExplain)
+                    WorkspaceIconButton(title: "Edit \(route.publicHostname)", icon: "pencil", action: onEdit)
+                    WorkspaceMenu(title: "Actions for \(route.publicHostname)") { routeActions }
+                }
+                .frame(width: layout.actionsWidth, alignment: .trailing)
 
-            if let health {
-                Text(health.label).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(health.label)
+                Toggle("Enable \(route.publicHostname)", isOn: Binding(get: { route.active }, set: onSetActive))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .disabled(cloudflaredBusy)
+                    .frame(width: layout.controlWidth, alignment: .trailing)
             }
+            .padding(.vertical, 9)
+        }
+        .contextMenu { routeActions }
+    }
 
-            HStack(spacing: 0) {
-                rowAction(icon: "pencil", help: "Edit") { onEdit() }
-                rowAction(icon: "trash", help: "Delete") { onDelete() }
-            }
+    private var healthColor: Color {
+        switch health {
+        case .reachable: return .workspaceGreen
+        case .checking, .none: return .workspaceSecondary
+        default: return .orange
+        }
+    }
 
-            Toggle("Enable \(route.publicHostname)", isOn: Binding(
-                get: { route.active },
-                set: { onSetActive($0) }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.mini)
+    @ViewBuilder private var routeActions: some View {
+        Button("Explain Route…", action: onExplain)
+        Button("Check Reachability", action: onCheck)
+            .disabled(!route.active || health == .checking || AppSettings.reviewDirectory != nil)
+        Button("Edit Route…", action: onEdit)
+        Button(route.active ? "Disable" : "Enable") { onSetActive(!route.active) }
             .disabled(cloudflaredBusy)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(isHovered ? Color.primary.opacity(0.04) : Color.clear)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.15)) { isHovered = hovering }
-        }
-        .contextMenu {
-            Button("Check Reachability") { onCheck() }
-                .disabled(!route.active || health == .checking)
-            Button("Edit Route") { onEdit() }
-            Button(route.active ? "Disable" : "Enable") { onSetActive(!route.active) }
-            Divider()
-            Button("Delete Route", role: .destructive) { onDelete() }
-        }
-    }
-
-    private var badgeColor: Color {
-        route.kind == .php ? .blue : .green
-    }
-
-    private func rowAction(icon: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.callout)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(hoveredAction == icon ? Color.primary.opacity(0.08) : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(hoveredAction == icon ? .primary : .secondary)
-        .onHover { h in hoveredAction = h ? icon : nil }
-        .help(help)
-        .accessibilityLabel("\(help) \(route.publicHostname)")
+        Divider()
+        Button("Delete Route…", role: .destructive, action: onDelete)
     }
 }
