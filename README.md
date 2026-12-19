@@ -75,6 +75,10 @@ The app's **Environment** screen verifies all prerequisites with copy-pasteable 
 5. Start FrankenPHP and MariaDB from the sidebar controls.
 6. Open `https://your-site.test`.
 
+## Updates
+
+Click **Check for Updates** under the Nest version at the top of the sidebar. With the sidebar hidden, choose **Nest → Check for Updates…** from the menu bar. Automatic checks are available in **Nest → Settings…**.
+
 ## App Data
 
 Nest stores its own config under a bundle-specific app support directory:

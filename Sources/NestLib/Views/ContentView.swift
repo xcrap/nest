@@ -123,14 +123,12 @@ private struct WorkspaceSidebar: View {
         GeometryReader { proxy in
             let compact = proxy.size.height < 630
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text("Nest").font(.system(size: 15, weight: .semibold))
-                    Spacer()
+                HStack(spacing: 2) {
+                    SidebarUpdateButton()
+                    Spacer(minLength: 0)
                     WorkspaceIconButton(title: "Hide sidebar", icon: "sidebar.left") { visible = false }
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, 4)
-                .frame(height: compact ? 34 : 43)
+                .frame(height: compact ? 49 : 57)
                 ScrollView {
                     VStack(alignment: .leading, spacing: compact ? 1 : 3) {
                         section("Workspace")
@@ -166,6 +164,63 @@ private struct WorkspaceSidebar: View {
 
     private func item(_ section: SidebarItem, count: Int? = nil) -> some View {
         SidebarButton(section: section, count: count, selection: $selection)
+    }
+}
+
+private struct SidebarUpdateButton: View {
+    @Environment(\.updateChecker) private var updateChecker
+    @State private var hovered = false
+    private static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+
+    var body: some View {
+        Button {
+            updateChecker?.checkForUpdates()
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 7) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .frame(width: 36, height: 36)
+                    title
+                }
+                .fixedSize()
+                title.padding(.leading, 6)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(hovered && updateChecker != nil ? 0.045 : 0), in: .rect(cornerRadius: 10))
+            .contentShape(.rect)
+        }
+        .buttonStyle(HeaderStyle())
+        .disabled(updateChecker == nil)
+        .onHover { hovered = $0 }
+        .accessibilityLabel("Check for Updates")
+        .accessibilityValue(Self.version.map { "Nest \($0)" } ?? "Nest")
+        .help(updateChecker == nil ? "Update checks are unavailable" : "Check for Updates")
+    }
+
+    private var title: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("Nest").font(.system(size: 16, weight: .semibold))
+                if let version = Self.version {
+                    Text(version).font(.system(size: 11, weight: .medium))
+                        .monospacedDigit().foregroundStyle(Color.workspaceSecondary)
+                }
+            }
+            Text("Check for Updates")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(updateChecker == nil ? Color.workspaceSecondary : .workspaceAccent)
+                .underline(hovered && updateChecker != nil)
+        }
+        .lineLimit(1)
+    }
+
+    /// Keep the app name and version legible when Sparkle disables manual checks.
+    private struct HeaderStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.opacity(configuration.isPressed ? 0.65 : 1)
+        }
     }
 }
 

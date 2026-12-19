@@ -23,11 +23,14 @@ struct NestApp: App {
         .defaultSize(width: 1100, height: 720)
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesButton(appDelegate: appDelegate)
+            }
             SectionCommands()
         }
 
         Settings {
-            SettingsView(updater: appDelegate.updaterController.updater)
+            SettingsView(appDelegate: appDelegate)
         }
     }
 }
@@ -35,7 +38,7 @@ struct NestApp: App {
 private struct MainWindowSceneView: View {
     @Environment(\.openWindow) private var openWindow
 
-    let appDelegate: AppDelegate
+    @ObservedObject var appDelegate: AppDelegate
 
     var body: some View {
         ContentView(processController: appDelegate.processController)
@@ -43,6 +46,7 @@ private struct MainWindowSceneView: View {
             .environmentObject(appDelegate.processController)
             .environmentObject(appDelegate.configDocuments)
             .environment(\.actionProcessController, appDelegate.processController)
+            .environment(\.updateChecker, appDelegate.canCheckForUpdates ? appDelegate : nil)
             .frame(minWidth: 800, minHeight: 500)
             .onAppear {
                 appDelegate.openMainWindowAction = openWindow
@@ -53,7 +57,7 @@ private struct MainWindowSceneView: View {
 // MARK: - App Delegate (Menu Bar + Window Management)
 
 @MainActor
-class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableObject, UpdateChecking {
     /// Created on first use (window or launch setup), not when the delegate is constructed.
     lazy var store = SiteStore()
     let processController = ProcessController()
@@ -63,6 +67,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updaterDelegate: nil,
         userDriverDelegate: nil
     )
+    @Published private(set) var canCheckForUpdates = false
     var statusItem: NSStatusItem?
     var openMainWindowAction: OpenWindowAction?
     private let statusMenu = NSMenu()
@@ -99,7 +104,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !didFinishSetup else { return }
         didFinishSetup = true
 
-        _ = updaterController
+        if AppSettings.reviewDirectory == nil {
+            updaterController.updater.publisher(for: \.canCheckForUpdates)
+                .removeDuplicates()
+                .assign(to: &$canCheckForUpdates)
+        }
         setupStatusBar()
         reviewObservation = processController.$tunnelReview.compactMap { $0?.id }
             .receive(on: DispatchQueue.main)
@@ -271,7 +280,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let checkUpdate = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        let checkUpdate = NSMenuItem(title: "Check for Updates…", action: canCheckForUpdates ? #selector(checkForUpdates) : nil, keyEquivalent: "")
         checkUpdate.target = self
         menu.addItem(checkUpdate)
 
@@ -301,6 +310,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func checkForUpdates() {
+        guard canCheckForUpdates, updaterController.updater.canCheckForUpdates else { return }
         updaterController.checkForUpdates(nil)
     }
 
@@ -359,10 +369,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func quitApp() { NSApp.terminate(nil) }
 }
 
+private struct CheckForUpdatesButton: View {
+    @ObservedObject var appDelegate: AppDelegate
+
+    var body: some View {
+        Button("Check for Updates…", action: appDelegate.checkForUpdates)
+            .disabled(!appDelegate.canCheckForUpdates)
+    }
+}
+
 // MARK: - Settings View
 
 struct SettingsView: View {
-    let updater: SPUUpdater
+    let appDelegate: AppDelegate
+    private var updater: SPUUpdater { appDelegate.updaterController.updater }
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginError: String?
     @State private var autoUpdate = true
@@ -407,9 +427,7 @@ struct SettingsView: View {
                         autoUpdate = updater.automaticallyChecksForUpdates
                     }
 
-                Button("Check for Updates Now…") {
-                    updater.checkForUpdates()
-                }
+                CheckForUpdatesButton(appDelegate: appDelegate)
             }
         }
         .formStyle(.grouped)
