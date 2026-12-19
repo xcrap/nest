@@ -3,6 +3,7 @@ import SwiftUI
 
 struct StorageRecoveryRow: View {
     @EnvironmentObject private var store: SiteStore
+    @EnvironmentObject private var processController: ProcessController
     let file: StoreFile
     @State private var replacement: URL?
     @State private var confirm = false
@@ -61,7 +62,7 @@ struct StorageRecoveryRow: View {
             Button("Cancel", role: .cancel) {}
             Button("Replace", role: .destructive) {
                 do {
-                    try store.recoverRecords(file, from: replacement)
+                    try store.recoverRecords(file, from: replacement, projectInUse: processController.projectInUse)
                     message = nil
                 } catch { message = error.localizedDescription }
             }

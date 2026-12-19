@@ -93,7 +93,7 @@ public final class ProcessController: ObservableObject {
     private let applyTunnel: TunnelApply?
     private let previewTunnel: TunnelPreview?
     @Published public private(set) var tunnelReview: TunnelReview?
-    private var lastSyncedTarget: String?
+    private var lastChangedTunnelTarget: String?
 
     public struct TunnelReview: Identifiable {
         public let id = UUID()
@@ -146,10 +146,19 @@ public final class ProcessController: ObservableObject {
 
     /// What a Caddy apply is built from: running sites and projects with a local domain.
     private struct CaddyRequest {
-        var settings: AppSettings
-        var force = false
-        var sites: [Site]
-        var projects: [AppProject]
+        let settings: AppSettings
+        let force: Bool
+        let sites: [Site]
+        let projects: [AppProject]
+        let input: CaddyInput
+
+        init(settings: AppSettings, force: Bool = false, sites: [Site], projects: [AppProject]) {
+            self.settings = settings
+            self.force = force
+            self.sites = sites
+            self.projects = projects
+            input = CaddyInput(settings: settings, sites: sites, projects: projects)
+        }
     }
 
     /// Compared by rendered output, so renaming a stopped site or editing a project's command
@@ -159,15 +168,16 @@ public final class ProcessController: ObservableObject {
         var directory: String
         var binary: String
 
-        init(_ request: CaddyRequest) {
-            let settings = request.settings
+        init(settings: AppSettings, sites: [Site], projects: [AppProject]) {
             rendered = ConfigRenderer(configDirectory: settings.caddyConfigDirectory, frankenphpLogPath: settings.runtimePaths.frankenphpLog)
-                .render(sites: request.sites, projects: request.projects)
+                .render(sites: sites, projects: projects)
             directory = settings.caddyConfigDirectory
             binary = settings.runtimePaths.frankenphpBinary
         }
     }
-    private var appliedCaddyInput: CaddyInput?
+    // Saving a file while stopped does not verify what an externally started Caddy loaded.
+    private var appliedCaddy: (input: CaddyInput, running: Bool)?
+    private var desiredCaddyInput: CaddyInput?
 
     /// An error about whether a service runs ("did not start", "is still running") stops being
     /// true once a refresh sees the opposite state. Configuration errors stay until the next apply.
@@ -248,8 +258,8 @@ public final class ProcessController: ObservableObject {
     }
 
     public func markCaddyPending(settings: AppSettings, sites: [Site], projects: [AppProject]) {
-        let request = CaddyRequest(settings: settings, sites: sites, projects: projects)
-        guard CaddyInput(request) != appliedCaddyInput, !caddyApplyState.isBusy else { return }
+        desiredCaddyInput = CaddyInput(settings: settings, sites: sites, projects: projects)
+        guard desiredCaddyInput != appliedCaddy?.input, !caddyApplyState.isBusy else { return }
         caddyApplyState = .pending
     }
 
@@ -341,9 +351,19 @@ public final class ProcessController: ObservableObject {
 
     // MARK: - FrankenPHP / Caddy
 
+    /// An edit can arrive before the first status snapshot or between polls.
+    func checkCaddyRunning() async -> Bool {
+        let running = await hooks.isCaddyRunning()
+        stateGeneration += 1
+        observeCaddyRunning(running)
+        return running
+    }
+
     public func applyCaddy(settings: AppSettings, sites: [Site], projects: [AppProject], force: Bool = false) {
         let refresh = force || queuedCaddy?.force == true
-        queuedCaddy = CaddyRequest(settings: settings, force: refresh, sites: sites, projects: projects)
+        let request = CaddyRequest(settings: settings, force: refresh, sites: sites, projects: projects)
+        desiredCaddyInput = request.input
+        queuedCaddy = request
         runQueuedCaddy()
     }
 
@@ -351,24 +371,18 @@ public final class ProcessController: ObservableObject {
     /// requests wait and the newest one is applied once that settles.
     private func runQueuedCaddy() {
         guard caddyTask == nil, !isServiceBusy("FrankenPHP"), let request = queuedCaddy else { return }
-        if !request.force && isApplied(CaddyInput(request)) { queuedCaddy = nil; return }
+        if !request.force && isApplied(request.input) { queuedCaddy = nil; return }
         caddyTask = Task {
             while !isServiceBusy("FrankenPHP"), let request = queuedCaddy {
                 queuedCaddy = nil
-                let input = CaddyInput(request)
+                let input = request.input
                 // Identical output (e.g. renaming a stopped site): nothing to validate, write or reload.
                 if !request.force && isApplied(input) { continue }
                 caddyApplyState = .applying
-                if request.force {
-                    let running = await hooks.isCaddyRunning()
-                    stateGeneration += 1
-                    frankenphpRunning = running
-                }
+                let running = await checkCaddyRunning()
                 do {
-                    let message = try await hooks.applyCaddy(request.settings, request.sites, request.projects, frankenphpRunning)
-                    clearFrankenPHPError()
-                    appliedCaddyInput = input
-                    caddyApplyState = .applied(message)
+                    let message = try await hooks.applyCaddy(request.settings, request.sites, request.projects, running)
+                    recordCaddyApply(input, running: running, message: message)
                 } catch {
                     frankenphpError = error.localizedDescription
                     caddyApplyState = .failed(error.localizedDescription)
@@ -379,8 +393,23 @@ public final class ProcessController: ObservableObject {
     }
 
     private func isApplied(_ input: CaddyInput) -> Bool {
-        guard input == appliedCaddyInput, case .applied = caddyApplyState else { return false }
+        guard input == appliedCaddy?.input, appliedCaddy?.running == frankenphpRunning,
+              case .applied = caddyApplyState else { return false }
         return true
+    }
+
+    private func recordCaddyApply(_ input: CaddyInput, running: Bool, message: String) {
+        clearFrankenPHPError()
+        appliedCaddy = (input, running)
+        // Settings can change while validating, reloading or waiting for brew to start.
+        caddyApplyState = desiredCaddyInput == input && running == frankenphpRunning ? .applied(message) : .pending
+    }
+
+    private func observeCaddyRunning(_ running: Bool) {
+        assign(\.frankenphpRunning, running)
+        if case .applied = caddyApplyState, running != appliedCaddy?.running {
+            caddyApplyState = running ? .pending : .unverified
+        }
     }
 
     /// Ends a FrankenPHP start/stop and applies what was requested meanwhile, now that it is
@@ -396,16 +425,18 @@ public final class ProcessController: ObservableObject {
         beginOperation("FrankenPHP")
         caddyApplyState = .applying
         // This snapshot supersedes earlier requests; requests from now on wait for the start.
+        let initial = CaddyRequest(settings: settings, sites: sites, projects: projects)
+        desiredCaddyInput = initial.input
         queuedCaddy = nil
         Task {
             // A site toggle may be applying right now: start after it instead of dropping the request.
             while let pending = caddyTask { await pending.value }
-            var request = CaddyRequest(settings: settings, sites: sites, projects: projects)
+            var request = initial
             if let newer = queuedCaddy { request = newer; queuedCaddy = nil }
             caddyApplyState = .applying
+            let running = await checkCaddyRunning()
             do {
-                _ = try await hooks.applyCaddy(request.settings, request.sites, request.projects, frankenphpRunning)
-                appliedCaddyInput = CaddyInput(request)
+                _ = try await hooks.applyCaddy(request.settings, request.sites, request.projects, running)
             } catch {
                 frankenphpError = error.localizedDescription
                 caddyApplyState = .failed(error.localizedDescription)
@@ -413,13 +444,12 @@ public final class ProcessController: ObservableObject {
                 return
             }
             do {
-                if !frankenphpRunning {
+                if !running {
                     try await hooks.brew(.start, "frankenphp")
                     guard await waitForCaddy() else { throw ConfigurationFailure("FrankenPHP did not become ready. Check its log.") }
                 }
                 frankenphpRunning = true
-                clearFrankenPHPError()
-                caddyApplyState = .applied("Applied to Caddy")
+                recordCaddyApply(request.input, running: true, message: "Applied to Caddy")
             } catch {
                 setRunStateError("FrankenPHP", error.localizedDescription, clearsWhenRunning: true)
                 caddyApplyState = .failed(error.localizedDescription)
@@ -591,7 +621,7 @@ public final class ProcessController: ObservableObject {
                             continue
                         }
                         if job.previewOnly || preview.requiresConfirmation ||
-                            (preview.hasRemoteRoutes && lastSyncedTarget != target && preview.hasChanges) {
+                            (preview.hasRemoteRoutes && lastChangedTunnelTarget != target && preview.hasChanges) {
                             tunnelReview = TunnelReview(preview: preview, request: job)
                             tunnelApplyState = .pending
                             continue
@@ -608,7 +638,9 @@ public final class ProcessController: ObservableObject {
                             settings: job.settings, routes: job.routes, sites: job.sites, projects: job.projects,
                             running: shouldRun, push: job.push, approvedPreview: approval)
                     }
-                    if job.push { lastSyncedTarget = target }
+                    // A connector start or DNS sync with matching ingress does not
+                    // establish approval for the first change to an existing tunnel.
+                    if job.push, approval?.hasChanges == true { lastChangedTunnelTarget = target }
                     cloudflaredRunning = shouldRun
                     cloudflaredError = nil
                     let status = job.push ? "Published • DNS and routes synced"
@@ -722,7 +754,7 @@ public final class ProcessController: ObservableObject {
             refreshTask = nil
             guard generation == stateGeneration else { return }
             if !isServiceBusy("FrankenPHP") {
-                assign(\.frankenphpRunning, snapshot.frankenphp)
+                observeCaddyRunning(snapshot.frankenphp)
                 if !snapshot.frankenphp, portRedirectError != nil { setPortRedirectError(nil) }
                 resolveRunStateError("FrankenPHP", running: snapshot.frankenphp)
             }
@@ -753,6 +785,37 @@ public final class ProcessController: ObservableObject {
 
     // MARK: - Projects
 
+    /// Also look for an installed login job before the first status refresh. This is a
+    /// filesystem check only, with no synchronous launchctl or process-table queries.
+    public func projectInUse(_ project: AppProject) -> Bool {
+        guard AppSettings.reviewDirectory == nil else { return false }
+        return isProjectBusy(project) || isProjectRunning(project) ||
+            hooks.projectLifecycle().hasInstalledAgent(ProjectLaunchPlanner.statusPlan(for: project))
+    }
+
+    /// Leave the old definition on disk until even a matching job from the other build is
+    /// gone. Otherwise a failed unload after a port or directory edit cannot be retried.
+    public func saveProjectEdit(_ updated: AppProject, store: SiteStore) async throws {
+        guard let previous = store.project(id: updated.id) else {
+            throw ConfigurationFailure("This project no longer exists.")
+        }
+        guard store.skippedRecords[.projects] == nil, !store.unreadableFiles.contains(.projects) else {
+            throw ConfigurationFailure("Recover projects.json in Settings → Environment → Storage before editing projects.")
+        }
+        let restart = ProjectLaunchPlanner.requiresRestart(from: previous, to: updated) && projectInUse(previous)
+        if restart, let failure = await stopProjectForChange(previous) { throw ConfigurationFailure(failure) }
+        guard store.project(id: previous.id) == previous, store.updateProject(updated) else {
+            if restart, store.project(id: previous.id) == previous { startProject(previous) }
+            throw ConfigurationFailure(store.saveError(.projects) ?? store.saveError(.tunnelRoutes) ?? "Could not save the project.")
+        }
+        if restart, let saved = store.project(id: updated.id) {
+            startProject(saved)
+        } else if let error = projectErrors[updated.id], error == ProjectPortChecker.launchIssue(for: previous),
+                  ProjectPortChecker.launchIssue(for: updated) == nil {
+            projectErrors[updated.id] = nil
+        }
+    }
+
     public func startProject(_ project: AppProject) { operateProject(project, start: true) }
     public func stopProject(_ project: AppProject) { operateProject(project, start: false) }
     private func operateProject(_ project: AppProject, start: Bool) {
@@ -776,10 +839,10 @@ public final class ProcessController: ObservableObject {
             return
         }
         let lifecycle = hooks.projectLifecycle
-        runProjectOperation(updated, .starting) {
+        runProjectOperation(previous, .starting) {
             let service = lifecycle()
-            let stopped = service.stop(ProjectLaunchPlanner.plan(for: previous))
-            if stopped.running { return stopped }
+            let stopped = service.stopForChange(ProjectLaunchPlanner.statusPlan(for: previous))
+            if stopped.error != nil || stopped.running { return stopped }
             return service.start(ProjectLaunchPlanner.plan(for: updated))
         }
     }
@@ -808,7 +871,7 @@ public final class ProcessController: ObservableObject {
         stateGeneration += 1
         // Only a project still running has an old definition to replace; a stopped one picks
         // up the edit on its next start.
-        if let queued = queuedRestarts.removeValue(forKey: id), outcome.running {
+        if let queued = queuedRestarts.removeValue(forKey: id), outcome.running, outcome.error == nil {
             restartProject(from: queued.previous, to: queued.updated)
         }
     }
@@ -816,6 +879,10 @@ public final class ProcessController: ObservableObject {
     /// Stops a project before its record is deleted. Returns an error, and leaves the project
     /// in place, if it is still running or its launch agent (which starts at login) remains.
     public func stopProjectForDeletion(_ project: AppProject) async -> String? {
+        await stopProjectForChange(project)
+    }
+
+    private func stopProjectForChange(_ project: AppProject) async -> String? {
         guard AppSettings.reviewDirectory == nil else { return nil }
         guard projectOperations[project.id] == nil else { return "\(project.name) is busy. Try again when it finishes." }
         projectOperations[project.id] = .stopping
@@ -823,21 +890,21 @@ public final class ProcessController: ObservableObject {
         stateGeneration += 1
         let lifecycle = hooks.projectLifecycle
         let (outcome, agentRemains) = await BlockingWork.run(qos: .userInitiated) { () -> (ProjectRuntimeState, Bool) in
-            let plan = ProjectLaunchPlanner.plan(for: project)
+            let plan = ProjectLaunchPlanner.statusPlan(for: project)
             let service = lifecycle()
-            let outcome = service.stop(plan)
+            let outcome = service.stopForChange(plan)
             return (outcome, service.hasInstalledAgent(plan))
         }
-        // A project being deleted is not restarted with an edit made meanwhile.
+        // The caller decides what to save or start once this stop completes.
         queuedRestarts[project.id] = nil
+        if agentRemains { installedJobs.insert(project.id) } else { installedJobs.remove(project.id) }
         finishProjectOperation(project.id, outcome)
-        guard !outcome.running, !agentRemains else {
-            let message = outcome.error ?? "\(project.name) could not be stopped, so it was not deleted."
+        guard outcome.error == nil, !outcome.running, !agentRemains else {
+            let message = outcome.error ?? "\(project.name) could not be stopped. Stop the job in Projects and retry."
             // Also shown on the row, in case the view that asked is gone by now.
             projectErrors[project.id] = message
             return message
         }
-        installedJobs.remove(project.id)
         projectStatuses[project.id] = nil
         projectErrors[project.id] = nil
         return nil
@@ -936,7 +1003,7 @@ public final class ProcessController: ObservableObject {
         guard AppSettings.reviewDirectory == nil else { return }
         Task {
             let running = await hooks.isCaddyRunning()
-            if !isServiceBusy("FrankenPHP") { assign(\.frankenphpRunning, running) }
+            if !isServiceBusy("FrankenPHP") { observeCaddyRunning(running) }
             restoreSystemRulesIfNeeded()
         }
     }

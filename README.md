@@ -84,9 +84,11 @@ Nest stores its own config under a bundle-specific app support directory:
 
 Nest stores site records in `sites.json`, projects in `projects.json`, public routes in `tunnels.json` and app settings in `settings.json`.
 
-If a file is damaged, Nest keeps readable records available for inspection and tries to save a copy of the original. It blocks writes to that file and dependent configuration changes. For example, an unreadable tunnel file blocks publication but leaves Caddy available.
+If a file is damaged, Nest keeps readable records available for inspection and tries to save a copy of the original. It blocks writes to that file and dependent configuration changes. For example, an unreadable tunnel file blocks publication but leaves Caddy available. Nest treats incomplete settings files as damaged. It removes API tokens from new settings backups and skips the backup if it cannot safely read the JSON.
 
-Open **Settings → Environment → Storage** to see skipped record numbers and reveal the backup. For sites, projects and tunnels, **Restore from File** accepts a complete readable list. **Keep Readable Records** discards the skipped records after confirmation. Both actions require an intact backup and an unchanged original. If the backup could not be made or settings are damaged, repair the file outside Nest and reopen the app. A failed linked rename restores the previous site data.
+Open **Settings → Environment → Storage** to see skipped record numbers and reveal the backup. For sites, projects and tunnels, **Restore from File** accepts a complete readable list. **Keep Readable Records** discards the skipped records after confirmation. Both actions require an intact backup and an unchanged original. Stop affected project jobs in **Projects** before restoring a list that removes them or changes how they launch. If the backup could not be made or settings are damaged, repair the file outside Nest and reopen the app. A failed linked rename restores the previous site data.
+
+The one-time Mind import keeps existing project IDs when hostnames match and updates imported links accordingly. Nest disables or skips routes it cannot reproduce, including path restrictions and multiple rules for one hostname. Check **Storage** for warnings. If a Mind JSON file cannot be read, repair it and reopen Nest to retry the import.
 
 All service config files live in their Homebrew default locations:
 
@@ -148,11 +150,11 @@ Press **Cmd+F** to search Sites, Projects, Tunnels or DNS. Projects can be filte
 
 **Projects** manages commands with launch agents. Set a local domain such as `app` to serve `https://app.test` through Caddy. The proxy uses `127.0.0.1:<port>` for the upstream Host header and preserves the original in `X-Forwarded-Host`. Local names must be unique across projects and sites.
 
-Use **Suggest** to find an available port. Save checks again for reserved ports, other projects and visible listeners. An edited project may reuse a port held entirely by its own job. A literal `PORT` assignment must agree with the saved port. Dynamic shell expressions can still choose a different port at runtime.
+Use **Suggest** to find an available port. Save checks again for reserved ports, other projects and visible listeners. An edited project may reuse a port held entirely by its own job. Start rejects reserved ports and ports outside the valid range, including for older projects. A literal `PORT` assignment must agree with the saved port even when other variables use shell expansions. Dynamic shell expressions can still choose a different port at runtime.
 
-Editing the port, command or directory of a running project restarts it. **Stop** also works when a job was installed but never became ready. Nest recognizes matching jobs from the development and packaged builds by project ID, directory and port. It leaves unrelated processes alone. Deletion stops matching jobs before removing the project.
+Editing the port, command or directory of a running project restarts it. If the old job fails to stop, Nest keeps the previous definition so you can retry. **Stop** also works when a job was installed but never became ready. Nest recognizes matching jobs from the development and packaged builds by project ID, directory and port. It leaves unrelated processes alone. Deletion stops matching jobs before removing the project.
 
-Sites and Projects show the result of Caddy validation. Automatic edits skip identical output. **Apply** and **Retry** check the current service state, validate the configuration including imports, and reload Caddy if running. When stopped, Nest saves the validated configuration.
+Sites and Projects show the result of Caddy validation. Automatic edits skip identical output. When the output changes, or you choose **Apply** or **Retry**, Nest checks the current service state, validates the configuration including imports, and reloads Caddy if running. When stopped, Nest saves the validated configuration. Changes to Caddy settings during an apply remain pending until applied.
 
 ### Explain Route
 
@@ -170,7 +172,7 @@ nestctl --dev explain app.example.com
 1. Choose **Preview Sync** in Tunnels or Settings → Cloudflare to compare saved routes with the remote tunnel. Preview reads the current rules without starting the connector or changing DNS.
 2. Check additions, destination changes, removals, rule order and the default response. **Import** saves supported remote routes as manual origins and opens a fresh comparison. Rules that Nest cannot reproduce are flagged.
 3. Review any remaining changes before publishing. **Cancel** leaves local edits and imports saved. **Sync Now** retries pending or failed changes. Opening Nest alone does not publish.
-4. Saved edits can sync automatically. Nest asks before replacing, removing or reordering existing rules and before the first change to an already populated tunnel in a session. Subsequent additions can sync automatically. Without API settings, changes apply only to the local connector.
+4. Saved edits can sync automatically. Nest asks before replacing, removing or reordering existing rules and before the first change to an already populated tunnel in a session. A sync with matching rules leaves that first review pending. Subsequent additions can sync automatically. Without API settings, changes apply only to the local connector.
 
 The CLI prints a preview ID. A push that would replace, reorder or remove existing rules requires the corresponding ID. Replace `PREVIEW_ID` with the value you reviewed.
 
@@ -179,7 +181,7 @@ nestctl preview-cloudflare
 nestctl push-cloudflare --confirm PREVIEW_ID
 ```
 
-Nest checks the approved snapshot before DNS writes and again before updating ingress. A changed snapshot stops the update. The final read and write are separate requests, so avoid simultaneous dashboard edits. Matching rules need no replacement. Publication preserves global tunnel settings, including WARP, reuses proxied CNAME records for the selected tunnel and creates missing records. Nest reports conflicting records and leaves existing DNS records in place, including after route deletion. Manage them under **DNS**.
+For a standard `<uuid>.cfargotunnel.com` target, the UUID must match the selected tunnel ID. Nest checks the approved snapshot before DNS writes and again before updating ingress. A changed snapshot stops the update. The final read and write are separate requests, so avoid simultaneous dashboard edits. Matching rules need no replacement. Publication preserves global tunnel settings, including WARP, reuses proxied CNAME records for the selected tunnel and creates missing records. Nest reports conflicting records and leaves existing DNS records in place, including after route deletion. Manage them under **DNS**.
 
 Opening Tunnels and successful publication check public HTTPS reachability. Use the refresh button above the list to check all enabled routes or choose **Check Reachability** for one route. If public DNS resolves a name that this Mac cannot find, **Refresh Mac DNS** requests administrator approval to flush the cache and signal `mDNSResponder`. Publication never requests that approval automatically.
 
@@ -189,7 +191,7 @@ Opening Tunnels and successful publication check public HTTPS reachability. Use 
 
 **Settings → Config** displays generated Caddyfile and cloudflared YAML as read-only. Use site/route records to change generated routing. Add custom Caddy configuration in **Overrides** (`overrides/custom.caddy`), or edit `security.conf` and `php-app`; these files are preserved during regeneration.
 
-Editor drafts survive tab and section changes. Quit asks before discarding unsaved drafts. The editor detects external file changes, reports write failures, and offers **Recovery → Restore Previous Version** or **Discard & Reload**. Caddy support files are validated in an isolated staging directory before saving and reloading. PHP and MariaDB configuration saves require a service restart to take effect.
+Editor drafts survive tab and section changes. Quit asks before discarding unsaved drafts. The editor detects external file changes, reports write failures, and offers **Recovery → Restore Previous Version** or **Discard & Reload**. Nest validates Caddy support files in an isolated directory before saving and reloading, including when the source folders are symbolic links. It checks PHP directives even when no PHP site is enabled. PHP and MariaDB configuration saves require a service restart to take effect.
 
 Before replacing a file, Nest saves its previous contents in a `.nest-backups` directory one level above the file's parent. Backups are kept outside Caddy import globs. Nest checks the editor baseline again after validation. If applying changes fails, Nest restores the previous file unless it detects a newer edit. After a failed connector restart, Nest restores the prior launch definition and attempts to restart it only if it was previously running. If Cloudflare rejects a publication, the local configuration and any DNS records already created may remain in place. Review the error and preview again before retrying.
 

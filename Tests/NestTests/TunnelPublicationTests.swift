@@ -115,6 +115,32 @@ enum TunnelPublicationTests {
                       "invalid \(field) fails before any request")
             }
         }
+
+        var switched = cf
+        switched.tunnelDomain = "\(cf.tunnelId.uppercased()).CFARGOTUNNEL.COM."
+        switched.tunnelId = cf.tunnelId.replacingOccurrences(of: "-", with: "")
+        check(NestValidation.cloudflareSettingsIssues(switched).isEmpty,
+              "UUID formatting, DNS case and a trailing dot do not change the selected tunnel")
+        switched.tunnelId = "12345678-2222-4444-aaaa-123456789012"
+        check(NestValidation.cloudflareSettingsIssues(switched).contains { $0.contains("different tunnel") },
+              "the settings form and local connector validation reject a stale DNS target")
+        TunnelDNSProtocol.configure { _ in (200, #"{"success":true,"errors":[],"result":{}}"#) }
+        do {
+            let route = TunnelRoute(kind: .app, subdomain: "new", publicDomain: "example.com",
+                                    localDomain: "new.test", originPort: 3000)
+            try await CloudflareService.publishTunnel(settings: switched, routes: [route], sites: [], projects: [], session: session)
+            check(false, "publishing must reject DNS for a different tunnel")
+        } catch {
+            check(error.localizedDescription.contains("different tunnel") && TunnelDNSProtocol.requests.isEmpty
+                  && TunnelDNSProtocol.zoneLookups == 0, "a tunnel switch with stale DNS fails before any API request")
+        }
+        do {
+            try await CloudflareService.createDNSRecord(subdomain: "new", settings: switched, session: session)
+            check(false, "direct DNS creation must reject a stale tunnel target")
+        } catch {
+            check(error.localizedDescription.contains("different tunnel") && TunnelDNSProtocol.requests.isEmpty,
+                  "DNS-only requests cannot write to the previous tunnel")
+        }
         do {
             _ = try await CloudflareService.listDNSRecords(settings: badZone, session: session)
             check(false, "listing with an invalid zone ID must fail")

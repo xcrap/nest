@@ -65,22 +65,25 @@ public struct CloudflareSettings: Codable, Equatable, Sendable {
             configPath: configPath.isEmpty ? yamlPath : configPath
         )
 
-        if let content = try? String(contentsOfFile: settings.configPath, encoding: .utf8) {
-            if let tunnelName = value(in: content, for: "tunnel") {
+        if FileManager.default.fileExists(atPath: settings.configPath) {
+            // A broken configuration must not switch Auto Detect to a different
+            // tunnel just because a credentials JSON file is also present.
+            guard let content = try? String(contentsOfFile: settings.configPath, encoding: .utf8) else { return .init() }
+            if let raw = rawValue(in: content, for: "tunnel") {
+                guard let tunnelName = NestValidation.decodedYAMLScalar(raw), !tunnelName.isEmpty else { return .init() }
                 settings.tunnelName = tunnelName
             }
-            if let credentials = value(in: content, for: "credentials-file") {
+            if let raw = rawValue(in: content, for: "credentials-file") {
+                guard let credentials = NestValidation.decodedYAMLScalar(raw), !credentials.isEmpty else { return .init() }
                 settings.credentialsFilePath = credentials
-                if settings.tunnelId.isEmpty {
-                    settings.tunnelId = URL(fileURLWithPath: credentials).deletingPathExtension().lastPathComponent
-                }
+                settings.tunnelId = URL(fileURLWithPath: credentials).deletingPathExtension().lastPathComponent
             }
         }
 
         if settings.credentialsFilePath.isEmpty,
-           let jsonPath = try? FileManager.default.contentsOfDirectory(atPath: configDirectory)
-            .map({ (configDirectory as NSString).appendingPathComponent($0) })
-            .first(where: { $0.hasSuffix(".json") }) {
+           let files = try? FileManager.default.contentsOfDirectory(atPath: configDirectory).filter({ $0.hasSuffix(".json") }),
+           files.count == 1, let file = files.first {
+            let jsonPath = (configDirectory as NSString).appendingPathComponent(file)
             settings.credentialsFilePath = jsonPath
             settings.tunnelId = URL(fileURLWithPath: jsonPath).deletingPathExtension().lastPathComponent
         }
@@ -144,16 +147,13 @@ public struct CloudflareSettings: Codable, Equatable, Sendable {
         !apiToken.isEmpty && !zoneId.isEmpty && !accountId.isEmpty && !tunnelId.isEmpty && !tunnelDomain.isEmpty
     }
 
-    private static func value(in content: String, for key: String) -> String? {
-        content
-            .split(separator: "\n")
-            .compactMap { line -> String? in
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.hasPrefix("\(key):") else { return nil }
-                return trimmed
-                    .replacingOccurrences(of: "\(key):", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            .first
+    private static func rawValue(in content: String, for key: String) -> String? {
+        let prefix = "\(key):"
+        for line in content.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix(prefix) else { continue }
+            return String(trimmed.dropFirst(prefix.count))
+        }
+        return nil
     }
 }

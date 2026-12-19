@@ -118,10 +118,10 @@ public struct ConfigPreviewView: View {
         let baseline = ConfigurationService.Baseline(draft.existed ? draft.baseline : nil)
         let config = selectedConfig
         let settings = store.settings
-        let running = processController?.frankenphpRunning ?? false
         Task {
             await documents.save(path: target) { content in
                 if config == .security || config == .snippet || config == .overrides {
+                    let running = await processController?.checkCaddyRunning() ?? false
                     return try await ConfigurationService.shared.saveCaddySupport(content: content, path: target, settings: settings, running: running, baseline: baseline)
                 }
                 try await ConfigurationService.shared.save(content: content, path: target, baseline: baseline)

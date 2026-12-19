@@ -134,7 +134,7 @@ struct TunnelSyncPlan {
 
     /// Match equivalent defaults, including an omitted catchall hostname. A remote
     /// override of a global option must still be flagged if publication would drop it.
-    private struct Rule: Equatable {
+    struct Rule: Equatable {
         let host: String
         let service: String
         let header: String

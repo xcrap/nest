@@ -118,8 +118,39 @@ public enum ProjectCommandResolver {
         parseCommand(command, assignmentsOnly: true)?.environmentAssignments["PORT"]
     }
 
+    /// Whitespace inside a substitution belongs to its assignment. Skip the
+    /// complete expression without expanding it or treating its contents as PORT.
+    private static func skipExpansion(_ first: Character, in rest: inout Substring) -> Bool {
+        var ends: [Character] = []
+        if first == "`" {
+            ends.append("`")
+        } else if rest.first == "(" || rest.first == "{" {
+            ends.append(rest.removeFirst() == "(" ? ")" : "}")
+        }
+        while let end = ends.last {
+            guard let c = rest.popFirst() else { return false }
+            if c == end {
+                ends.removeLast()
+            } else if end == "'" {
+                continue
+            } else if c == "\\" {
+                guard rest.popFirst() != nil else { return false }
+            } else if c == "`" || c == "\"" || (c == "'" && end != "\"") {
+                ends.append(c)
+            } else if c == "$" && (rest.first == "(" || rest.first == "{") {
+                ends.append(rest.removeFirst() == "(" ? ")" : "}")
+            } else if c == "(" && end == ")" {
+                ends.append(")")
+            }
+        }
+        return true
+    }
+
     private static func parseCommand(_ command: String, assignmentsOnly: Bool = false) -> ParsedProjectCommand? {
         var tokens: [String] = []
+        // Full command resolution still delegates expansions to zsh. For validation only,
+        // an expansion makes just that assignment unknown, not every other literal.
+        var dynamicTokens: Set<Int> = []
         var current = ""
         var inSingleQuotes = false
         var inDoubleQuotes = false
@@ -131,7 +162,8 @@ public enum ProjectCommandResolver {
         let doubleQuoteExpansions: Set<Character> = ["$", "`"]
         let doubleQuoteEscapable: Set<Character> = ["$", "`", "\"", "\\", "\n"]
 
-        for character in command {
+        var rest = command[...]
+        while let character = rest.popFirst() {
             if isEscaping {
                 current.append(character)
                 isEscaping = false
@@ -154,13 +186,19 @@ public enum ProjectCommandResolver {
                 continue
             }
 
+            if doubleQuoteExpansions.contains(character) {
+                guard assignmentsOnly, skipExpansion(character, in: &rest) else { return nil }
+                dynamicTokens.insert(tokens.count)
+                current.append(character)
+                tokenStarted = true
+                continue
+            }
+
             if inDoubleQuotes {
                 if character == "\"" {
                     inDoubleQuotes = false
                 } else if character == "\\" {
                     isEscapingInDoubleQuotes = true
-                } else if doubleQuoteExpansions.contains(character) {
-                    return nil
                 } else {
                     current.append(character)
                 }
@@ -190,9 +228,10 @@ public enum ProjectCommandResolver {
                 return nil
             }
 
-            if assignmentsOnly && (character == ";" || character == "&" || character == "|") { break }
+            if assignmentsOnly && ";&|<>\n".contains(character) { break }
             if character.unicodeScalars.allSatisfy(shellOnlyCharacters.contains) {
-                return nil
+                guard assignmentsOnly else { return nil }
+                dynamicTokens.insert(tokens.count)
             }
 
             if character.isWhitespace {
@@ -227,7 +266,8 @@ public enum ProjectCommandResolver {
 
         while argumentStartIndex < tokens.count,
               let assignment = parseEnvironmentAssignment(tokens[argumentStartIndex]) {
-            environmentAssignments[assignment.key] = assignment.value
+            // The final assignment wins, including a dynamic override of an earlier literal.
+            environmentAssignments[assignment.key] = dynamicTokens.contains(argumentStartIndex) ? nil : assignment.value
             argumentStartIndex += 1
         }
 

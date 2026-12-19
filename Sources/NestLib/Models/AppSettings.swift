@@ -37,6 +37,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Check before running detection. This also covers a valid envelope containing
+        // an empty, unrelated or entirely null payload.
+        guard try container.allKeys.contains(where: { try !container.decodeNil(forKey: $0) }) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                    debugDescription: "No recognizable Nest settings."))
+        }
         runtimePaths = try container.decodeIfPresent(RuntimePaths.self, forKey: .runtimePaths) ?? RuntimePaths.detectDefaults()
         caddyConfigDirectory = try container.decodeIfPresent(String.self, forKey: .caddyConfigDirectory) ?? "/opt/homebrew/etc"
         cloudflareSettings = try container.decodeIfPresent(CloudflareSettings.self, forKey: .cloudflareSettings) ?? CloudflareSettings.detectDefaults()

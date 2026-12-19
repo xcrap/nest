@@ -24,6 +24,16 @@ public enum NestValidation {
         return domain.isEmpty ? nil : domain
     }
 
+    static func normalizedTunnelRoute(_ route: TunnelRoute) -> TunnelRoute {
+        var updated = route
+        updated.subdomain = normalizedName(route.subdomain).lowercased()
+        updated.publicDomain = normalizedDomain(route.publicDomain)
+        updated.localDomain = normalizedDomain(route.localDomain)
+        let linkedSiteDomain = route.linkedSiteDomain.map { normalizedDomain($0, defaultTLD: "test") }
+        updated.linkedSiteDomain = linkedSiteDomain?.isEmpty == true ? nil : linkedSiteDomain
+        return updated
+    }
+
     /// The editable label for a `.test` site domain: only the trailing TLD is removed.
     public static func siteDomainLabel(_ domain: String) -> String {
         domain.hasSuffix(".test") ? String(domain.dropLast(".test".count)) : domain
@@ -133,12 +143,27 @@ public enum NestValidation {
 
         if !settings.tunnelDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(contentsOf: domainIssues(settings.tunnelDomain, field: "Cloudflare tunnel domain"))
+            if let mismatch = tunnelDomainMismatch(settings) { issues.append(mismatch) }
         }
 
         issues.append(contentsOf: pathIssues(settings.configPath, field: "cloudflared config path"))
         issues.append(contentsOf: pathIssues(settings.credentialsFilePath, field: "cloudflared credentials path"))
 
         return issues
+    }
+
+    /// Standard Cloudflare DNS targets encode the tunnel UUID. Preserve custom
+    /// hostnames, which need not encode any ID.
+    static func tunnelDomainMismatch(_ settings: CloudflareSettings) -> String? {
+        let suffix = ".cfargotunnel.com"
+        let domain = normalizedDomain(settings.tunnelDomain)
+        let selected = normalizedName(settings.tunnelId).lowercased()
+        guard !selected.isEmpty, domain.hasSuffix(suffix) else { return nil }
+        let target = String(domain.dropLast(suffix.count))
+        guard CloudflareService.isValidTunnelIdentifier(target),
+              target.replacingOccurrences(of: "-", with: "") != selected.replacingOccurrences(of: "-", with: "")
+        else { return nil }
+        return "The Cloudflare tunnel domain points to a different tunnel. Set the tunnel domain and Tunnel ID to the same UUID."
     }
 
     public static func normalizedCloudflareSettings(_ settings: CloudflareSettings) -> CloudflareSettings {
@@ -255,6 +280,27 @@ public enum NestValidation {
             return value
         }
         return "\"\(escapedString(value))\""
+    }
+
+    /// Decode the single-line scalars used in cloudflared files. Nest's own
+    /// double-quoted output uses JSON escapes. YAML single quotes use doubled apostrophes.
+    static func decodedYAMLScalar(_ raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = text.first, first != "#" else { return nil }
+        if first == "\"" || first == "'" {
+            // A comment may follow the closing quote. A # inside the quotes is literal.
+            let quoted = #"^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?=$|[ \t]+#)"#
+            guard let range = text.range(of: quoted, options: .regularExpression) else { return nil }
+            let scalar = text[range]
+            if first == "\"" {
+                return try? JSONDecoder().decode(String.self, from: Data(scalar.utf8))
+            }
+            return scalar.dropFirst().dropLast().replacingOccurrences(of: "''", with: "'")
+        }
+        if let comment = text.range(of: #"[ \t]+#"#, options: .regularExpression) {
+            return String(text[..<comment.lowerBound])
+        }
+        return text
     }
 
     public static func containsControlCharacters(_ value: String) -> Bool {

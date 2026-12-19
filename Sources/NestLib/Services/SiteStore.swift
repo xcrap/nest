@@ -27,7 +27,7 @@ public enum StoreFile: String, CaseIterable, Sendable {
 
 /// Shared ISO 8601 parsers for stored dates. `ISO8601DateFormatter` is thread-safe for parsing,
 /// so the formatters are created once instead of twice per decoded date.
-private enum StoreDateParser {
+enum StoreDateParser {
     nonisolated(unsafe) static let plain: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -289,7 +289,7 @@ public final class SiteStore: ObservableObject {
 
     /// Returns whether settings were loaded from disk. Migrations are saved once the token is known.
     private func loadSettings() -> Bool {
-        guard let result = loadStoredObject(AppSettings.self, file: .settings) else { return false }
+        guard let result = loadStoredSettings() else { return false }
         settings = result.value
         if readOnly { return true }
         // Only empty fields are detected: the required FrankenPHP binary on every launch (a cheap
@@ -396,9 +396,8 @@ public final class SiteStore: ObservableObject {
     }
 
     /// A file written by Nest is always an envelope; never reinterpret one as a legacy payload.
-    private func isEnvelope(_ data: Data) -> Bool {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
-        return object["schemaVersion"] != nil && object["payload"] != nil
+    private func isEnvelope(_ object: [String: Any]) -> Bool {
+        return object["schemaVersion"] != nil || object["payload"] != nil
     }
 
     private func isSupportedSchema(_ version: Int, file: StoreFile) -> Bool {
@@ -409,14 +408,16 @@ public final class SiteStore: ObservableObject {
         return true
     }
 
-    private func loadStoredObject<T: Codable>(_ type: T.Type, file: StoreFile) -> LoadedValue<T>? {
+    private func loadStoredSettings() -> LoadedValue<AppSettings>? {
+        let file = StoreFile.settings
         guard let data = readStoredData(file) else { return nil }
         do {
-            let envelope = try decoder.decode(StoreEnvelope<T>.self, from: data)
+            let envelope = try decoder.decode(StoreEnvelope<AppSettings>.self, from: data)
             guard isSupportedSchema(envelope.schemaVersion, file: file) else { return nil }
             return LoadedValue(value: envelope.payload, source: .envelope)
         } catch let envelopeError {
-            if !isEnvelope(data), let legacy = try? decoder.decode(type, from: data) {
+            if let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               !isEnvelope(object), let legacy = try? decoder.decode(AppSettings.self, from: data) {
                 if readOnly { return LoadedValue(value: legacy, source: .legacy) }
                 let backupMessage = backupFile(url(for: file), suffix: "legacy")
                 recordPersistenceError("Migrated legacy \(file.label) storage to schema version \(StoreSchema.currentVersion). \(backupMessage)")
@@ -438,7 +439,7 @@ public final class SiteStore: ObservableObject {
             envelopeError = error
         }
 
-        if isEnvelope(data) {
+        if let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], isEnvelope(object) {
             if let partial = try? decoder.decode(LossyEnvelope<Element>.self, from: data) {
                 guard isSupportedSchema(partial.schemaVersion, file: file) else { return nil }
                 return lossyLoad(partial.payload, file: file, source: .envelope)
@@ -516,6 +517,23 @@ public final class SiteStore: ObservableObject {
         }
     }
 
+    /// A legacy token must stay in the original until the Keychain write succeeds.
+    /// Never duplicate it into a migration or recovery backup.
+    private func settingsBackup(_ data: Data) throws -> Data {
+        var containsToken = false
+        func removingToken(_ value: Any) -> Any {
+            if let object = value as? [String: Any] {
+                if object["apiToken"] != nil { containsToken = true }
+                return object.filter { $0.key != "apiToken" }.mapValues(removingToken)
+            }
+            if let items = value as? [Any] { return items.map(removingToken) }
+            return value
+        }
+        let sanitized = removingToken(try JSONSerialization.jsonObject(with: data))
+        guard containsToken else { return data }
+        return try JSONSerialization.data(withJSONObject: sanitized, options: [.prettyPrinted, .sortedKeys])
+    }
+
     /// Backs up `url` once per distinct content: a file that stays broken across launches
     /// (until it is next saved) reuses its existing backup instead of adding one per launch.
     private func backupFile(_ url: URL, suffix: String) -> String {
@@ -523,7 +541,14 @@ public final class SiteStore: ObservableObject {
         let file = StoreFile.allCases.first { $0.fileName == url.lastPathComponent }
         let directory = url.deletingLastPathComponent()
         let prefix = "\(url.lastPathComponent).\(suffix)-"
-        if let existing = existingBackup(of: url, in: directory, prefix: prefix) {
+        let bytes: Data
+        do {
+            let original = try Data(contentsOf: url)
+            bytes = file == .settings ? try settingsBackup(original) : original
+        } catch {
+            return "Could not safely back up \(url.lastPathComponent). The original file is unchanged."
+        }
+        if let existing = existingBackup(matching: bytes, in: directory, prefix: prefix) {
             if let file { storageBackups[file] = existing }
             return "A backup of this version already exists at \(existing.path)."
         }
@@ -533,7 +558,11 @@ public final class SiteStore: ObservableObject {
         let backupURL = directory.appendingPathComponent("\(prefix)\(timestamp)-\(UUID().uuidString.prefix(8))")
 
         do {
-            try FileManager.default.copyItem(at: url, to: backupURL)
+            if file == .settings {
+                try bytes.write(to: backupURL, options: .withoutOverwriting)
+            } else {
+                try FileManager.default.copyItem(at: url, to: backupURL)
+            }
             if let file { storageBackups[file] = backupURL }
             return "A backup was written to \(backupURL.path)."
         } catch {
@@ -541,21 +570,23 @@ public final class SiteStore: ObservableObject {
         }
     }
 
-    private func existingBackup(of url: URL, in directory: URL, prefix: String) -> URL? {
+    private func existingBackup(matching bytes: Data, in directory: URL, prefix: String) -> URL? {
         func fileSize(_ url: URL) -> Int? { try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize }
-        guard let size = fileSize(url),
-              let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return nil }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return nil }
         // Compare sizes first so only plausible matches are read.
         let sameSize = names.filter { $0.hasPrefix(prefix) }.sorted()
             .map { directory.appendingPathComponent($0) }
-            .filter { fileSize($0) == size }
-        guard !sameSize.isEmpty, let current = try? Data(contentsOf: url) else { return nil }
-        return sameSize.first { (try? Data(contentsOf: $0)) == current }
+            .filter { fileSize($0) == bytes.count }
+        return sameSize.first { (try? Data(contentsOf: $0)) == bytes }
     }
 
     /// With no replacement the user explicitly accepts the readable subset. A replacement must
     /// be a complete, decodable list. Never replace a different file repaired outside Nest.
-    public func recoverRecords(_ file: StoreFile, from replacement: URL? = nil) throws {
+    public func recoverRecords(_ file: StoreFile, from replacement: URL? = nil,
+                               projectInUse: (AppProject) -> Bool = { project in
+                                   AppSettings.reviewDirectory == nil &&
+                                       ProjectLifecycleService().hasInstalledAgent(ProjectLaunchPlanner.statusPlan(for: project))
+                               }) throws {
         guard !readOnly, file != .settings, let damaged = damagedData[file],
               let backup = storageBackups[file], try Data(contentsOf: backup) == damaged else {
             throw ConfigurationFailure("An intact backup of the original file is required for recovery.")
@@ -587,6 +618,15 @@ public final class SiteStore: ObservableObject {
             sites = list
         case .projects:
             let list = Self.deduplicatingIDs(try records(appProjects), id: \.id, key: AppProject.sanitizedID).0
+            // A replacement may remove or redefine a readable project. Keep its old identity
+            // available until the user removes the corresponding login job in Projects.
+            let replacements = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+            for old in appProjects {
+                if let new = replacements[old.id], !ProjectLaunchPlanner.requiresRestart(from: old, to: new) { continue }
+                if projectInUse(old) {
+                    throw ConfigurationFailure("Stop \(old.name) in Projects before restoring projects.json. Its current job would lose its saved definition.")
+                }
+            }
             try restore(list)
             appProjects = list
         case .tunnelRoutes:
@@ -653,16 +693,6 @@ public final class SiteStore: ObservableObject {
         updated.localDomain = NestValidation.normalizedLocalDomain(project.localDomain)
         updated.directory = project.directory.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.command = project.command.trimmingCharacters(in: .whitespacesAndNewlines)
-        return updated
-    }
-
-    private func normalizedTunnelRoute(_ route: TunnelRoute) -> TunnelRoute {
-        var updated = route
-        updated.subdomain = route.subdomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        updated.publicDomain = NestValidation.normalizedDomain(route.publicDomain)
-        updated.localDomain = NestValidation.normalizedDomain(route.localDomain)
-        let linkedSiteDomain = route.linkedSiteDomain.map { NestValidation.normalizedDomain($0, defaultTLD: "test") }
-        updated.linkedSiteDomain = linkedSiteDomain?.isEmpty == true ? nil : linkedSiteDomain
         return updated
     }
 
@@ -855,7 +885,7 @@ public final class SiteStore: ObservableObject {
     /// Returns false, leaving the routes unchanged, when the change could not be saved.
     @discardableResult
     public func addTunnelRoute(_ route: TunnelRoute) -> Bool {
-        var route = normalizedTunnelRoute(route)
+        var route = NestValidation.normalizedTunnelRoute(route)
         let taken = Set(tunnelRoutes.map(\.id))
         if route.id.isEmpty || taken.contains(route.id) {
             route.id = Self.uniqueID(base: route.id.isEmpty ? UUID().uuidString : route.id, taken: taken)
@@ -868,7 +898,7 @@ public final class SiteStore: ObservableObject {
     @discardableResult
     public func updateTunnelRoute(_ route: TunnelRoute) -> Bool {
         guard let index = tunnelRoutes.firstIndex(where: { $0.id == route.id }) else { return false }
-        var updated = normalizedTunnelRoute(route)
+        var updated = NestValidation.normalizedTunnelRoute(route)
         updated.updatedAt = Date()
         var candidate = tunnelRoutes
         candidate[index] = updated
@@ -889,7 +919,7 @@ public final class SiteStore: ObservableObject {
     /// Returns false, leaving the routes unchanged, when the change could not be saved.
     @discardableResult
     public func replaceTunnelRoutes(_ routes: [TunnelRoute]) -> Bool {
-        guard commitTunnelRoutes(Self.deduplicatingIDs(routes.map(normalizedTunnelRoute), id: \.id).0) else { return false }
+        guard commitTunnelRoutes(Self.deduplicatingIDs(routes.map(NestValidation.normalizedTunnelRoute), id: \.id).0) else { return false }
         return true
     }
 
@@ -930,22 +960,35 @@ public final class SiteStore: ObservableObject {
     public func applyMindImport(_ payload: MindImportPayload) -> MindImportSummary {
         var importedProjects = 0
         var importedRoutes = 0
-        var updatedProjects = appProjects
-        var updatedRoutes = tunnelRoutes
+        var updatedProjects = appProjects.map(normalizedProject)
+        var updatedRoutes = tunnelRoutes.map(NestValidation.normalizedTunnelRoute)
+        var projectIndices: [String: Int] = [:]
 
-        for project in payload.projects {
-            if let index = updatedProjects.firstIndex(where: { $0.hostname == project.hostname || $0.id == project.id }) {
+        for project in payload.projects.map(normalizedProject) {
+            if let index = updatedProjects.firstIndex(where: { $0.hostname == project.hostname })
+                ?? updatedProjects.firstIndex(where: { $0.id == project.id }) {
                 var replacement = project
                 replacement.id = updatedProjects[index].id
                 replacement.createdAt = updatedProjects[index].createdAt
+                replacement.localDomain = project.localDomain ?? updatedProjects[index].localDomain
+                if project.command.isEmpty { replacement.command = updatedProjects[index].command }
+                if project.directory.isEmpty { replacement.directory = updatedProjects[index].directory }
                 updatedProjects[index] = replacement
+                projectIndices[project.id] = index
             } else {
+                projectIndices[project.id] = updatedProjects.count
                 updatedProjects.append(project)
                 importedProjects += 1
             }
         }
 
-        for route in payload.tunnelRoutes {
+        // A hostname match retains Nest's ID. A new project can also receive a suffix
+        // if its launch agent label collides. Remap only the incoming route references.
+        let uniqueProjects = Self.deduplicatingIDs(updatedProjects, id: \.id, key: AppProject.sanitizedID).0
+        for var route in payload.tunnelRoutes.map(NestValidation.normalizedTunnelRoute) {
+            if let id = route.linkedProjectID, let index = projectIndices[id] {
+                route.linkedProjectID = uniqueProjects[index].id
+            }
             if let index = updatedRoutes.firstIndex(where: { $0.publicHostname == route.publicHostname }) {
                 var replacement = route
                 replacement.id = updatedRoutes[index].id
@@ -957,8 +1000,7 @@ public final class SiteStore: ObservableObject {
             }
         }
 
-        let candidateProjects = Self.deduplicatingIDs(updatedProjects.map(normalizedProject), id: \.id, key: AppProject.sanitizedID).0
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let candidateProjects = uniqueProjects.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         // Check the final set so a batch can swap ports. Refuse the whole import instead
         // of retaining public routes that depended on a project we would have skipped.
         for project in candidateProjects where !appProjects.contains(project) {
@@ -970,7 +1012,7 @@ public final class SiteStore: ObservableObject {
             }
         }
         let candidateRoutes = resolvedLinks(
-            Self.deduplicatingIDs(updatedRoutes.map(normalizedTunnelRoute), id: \.id).0,
+            Self.deduplicatingIDs(updatedRoutes, id: \.id).0,
             sites: sites, projects: candidateProjects
         ).sorted { $0.publicHostname.localizedCaseInsensitiveCompare($1.publicHostname) == .orderedAscending }
 
@@ -1163,14 +1205,16 @@ public final class SiteStore: ObservableObject {
         // token from Mind would replace the unread one) or a target file is already failing to save.
         guard credentialLoaded, credentialError == nil, targets.allSatisfy({ saveErrors[$0] == nil }) else { return }
 
+        guard !settings.mindProjectDirectory.isEmpty else { return }
         let directory = URL(fileURLWithPath: settings.mindProjectDirectory)
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
 
-        guard let payload = try? MindImportService.buildPayload(
-            from: directory,
-            existingSites: sites,
-            currentSettings: settings
-        ) else {
+        let payload: MindImportPayload
+        do {
+            payload = try MindImportService.buildPayload(from: directory, existingSites: sites, existingRoutes: tunnelRoutes,
+                                                         currentSettings: settings)
+        } catch {
+            recordPersistenceError("Mind migration paused. \(error.localizedDescription) Repair the file and reopen Nest to retry.")
             return
         }
 
@@ -1180,8 +1224,7 @@ public final class SiteStore: ObservableObject {
             || payload.cloudflareSettings.hasAPIConfiguration
             || payload.cloudflareSettings.hasLocalConfiguration
 
-        guard hasImportableState else { return }
-
-        _ = applyMindImport(payload)
+        let warnings = hasImportableState ? applyMindImport(payload).warnings : payload.warnings
+        warnings.forEach { recordPersistenceError($0) }
     }
 }

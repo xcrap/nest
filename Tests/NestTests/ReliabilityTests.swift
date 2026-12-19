@@ -152,6 +152,32 @@ enum ReliabilityTests {
             check(locked.lastSaveError != nil, "failed migration is reported")
             check(try Data(contentsOf: lockedDirectory.appendingPathComponent("settings.json")) == legacyData, "failed Keychain migration preserves original token on disk")
 
+            // Raw settings use the legacy backup path before credentials have been migrated.
+            json["cloudflareSettings"] = ["apiToken": secret, "tunnelName": "keep-this-name"]
+            let raw = try JSONSerialization.data(withJSONObject: json)
+            for denied in [true, false] {
+                let folder = directory.appendingPathComponent(denied ? "raw-denied" : "raw-success")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let original = folder.appendingPathComponent("settings.json")
+                try raw.write(to: original)
+                let memory = MemoryCredentialStore()
+                let keychain: CredentialStore = denied ? DeniedCredentials() : memory
+                let result = SiteStore(dataDirectory: folder, defaults: AppSettings(), runOneTimeMigrations: false, credentialStore: keychain)
+                if denied {
+                    check(result.lastSaveError != nil, "denied raw migration reports the failure")
+                    check(try Data(contentsOf: original) == raw, "denied raw migration leaves the original intact")
+                } else {
+                    check(try memory.load() == secret, "raw migration transfers the token to Keychain")
+                }
+                let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                check(files.contains { $0.lastPathComponent.hasPrefix("settings.json.legacy-") }, "raw migration retains a backup")
+                for file in files where !denied || file.lastPathComponent != "settings.json" {
+                    let text = try String(contentsOf: file, encoding: .utf8)
+                    check(!text.contains(secret) && !text.contains("apiToken"), "new settings and backups omit the token")
+                    check(text.contains("keep-this-name"), "redaction preserves nonsecret settings")
+                }
+            }
+
             let deniedStore = SiteStore(dataDirectory: directory.appendingPathComponent("denied"), defaults: AppSettings(), runOneTimeMigrations: false, credentialStore: DeniedCredentials())
             check(!deniedStore.replaceCloudflareSettings(CloudflareSettings(apiToken: secret)), "Keychain error fails save")
             check(deniedStore.lastSaveError?.contains("Keychain unavailable") == true, "Keychain error is visible")

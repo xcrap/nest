@@ -13,9 +13,19 @@ public struct ProjectPortChecker {
         3306: "MariaDB", PrerequisiteChecker.nestDNSPort: "dnsmasq"
     ]
 
-    static func savedIssue(port: Int, projects: [AppProject], editingID: String?) -> String? {
+    /// Also checked when starting legacy or restored records that never went through the form.
+    static func launchIssue(port: Int) -> String? {
         if let issue = NestValidation.portIssues(port, field: "Project port").first { return issue }
-        if let service = reserved[port] { return "Port \(port) is reserved for \(service)." }
+        if let service = reserved[port] { return "Project port \(port) is reserved for \(service)." }
+        return nil
+    }
+
+    static func launchIssue(for project: AppProject) -> String? {
+        launchIssue(port: project.port) ?? NestValidation.commandPortIssue(project)
+    }
+
+    static func savedIssue(port: Int, projects: [AppProject], editingID: String?) -> String? {
+        if let issue = launchIssue(port: port) { return issue }
         if let other = projects.first(where: { $0.id != editingID && $0.port == port }) {
             return "Port \(port) belongs to the project ‘\(other.name)’."
         }

@@ -63,8 +63,9 @@ enum ProcessControllerTests {
                 if hold { hold = false; await withCheckedContinuation { resumeApply = $0 } }
                 return running ? "Applied to Caddy" : "Saved • FrankenPHP stopped"
             }
-            hooks.brew = { action, _ in calls.append("brew \(action.rawValue)") }
-            hooks.isCaddyRunning = { false }
+            var caddyUp = true
+            hooks.brew = { action, _ in calls.append("brew \(action.rawValue)"); caddyUp = false }
+            hooks.isCaddyRunning = { caddyUp }
             let controller = ProcessController(hooks: hooks)
             controller.frankenphpRunning = true
             controller.applyCaddy(settings: settings, sites: [a], projects: [])
@@ -78,6 +79,56 @@ enum ProcessControllerTests {
             check(calls == ["a.test:true", "brew stop", "a.test,b.test:false"], "the in-flight reload succeeds, then the edit is saved for the stopped server")
             check(controller.caddyApplyState == .applied("Saved • FrankenPHP stopped") && controller.frankenphpError == nil,
                   "no reload failure or rollback is reported")
+        }
+
+        // A saved file and a running instance are different states, even for identical input.
+        do {
+            var states = [Bool]()
+            var running = false
+            var hooks = inertHooks()
+            hooks.isCaddyRunning = { running }
+            hooks.captureStatus = { _, _ in .init(frankenphp: running, mariadb: false, cloudflared: false) }
+            hooks.applyCaddy = { _, _, _, up in states.append(up); return up ? "Reloaded" : "Saved" }
+            let controller = ProcessController(hooks: hooks)
+            controller.applyCaddy(settings: settings, sites: [a], projects: [])
+            await waitFor { controller.caddyApplyState == .applied("Saved") }
+            running = true
+            controller.refreshStatusSnapshot(settings: settings, projects: [])
+            await waitFor { controller.frankenphpRunning }
+            check(controller.caddyApplyState == .pending, "an external start invalidates a disk-only apply")
+            controller.applyCaddy(settings: settings, sites: [a], projects: [])
+            await waitFor { controller.caddyApplyState == .applied("Reloaded") }
+            running = false
+            controller.applyCaddy(settings: settings, sites: [b], projects: [])
+            await waitFor { controller.caddyApplyState == .applied("Saved") }
+            check(states == [false, true, false], "a changed configuration rechecks status even after an external stop")
+        }
+
+        // A settings save marks changes pending but does not request an automatic reload.
+        for start in [false, true] {
+            var resume: CheckedContinuation<Void, Never>?
+            var paths: [String] = []
+            var hooks = inertHooks()
+            hooks.isCaddyRunning = { true }
+            hooks.applyCaddy = { snapshot, _, _, _ in
+                paths.append(snapshot.runtimePaths.frankenphpLog)
+                if paths.count == 1 { await withCheckedContinuation { resume = $0 } }
+                return "Applied to Caddy"
+            }
+            let controller = ProcessController(hooks: hooks)
+            if start { controller.startFrankenPHP(settings: settings, sites: [a], projects: []) }
+            else { controller.applyCaddy(settings: settings, sites: [a], projects: []) }
+            await waitFor { resume != nil }
+            var edited = settings
+            edited.runtimePaths.frankenphpLog = "/tmp/new.log"
+            controller.markCaddyPending(settings: edited, sites: [a], projects: [])
+            check(controller.caddyApplyState.isBusy, "saving settings preserves the busy state")
+            resume?.resume()
+            await waitFor { !controller.caddyApplyState.isBusy }
+            check(controller.caddyApplyState == .pending && paths == [""], "an older apply cannot claim newer settings")
+            controller.applyCaddy(settings: edited, sites: [a], projects: [])
+            await waitFor { controller.caddyApplyState == .applied("Applied to Caddy") }
+            check(paths == ["", "/tmp/new.log"], "the new settings are used on the next apply")
         }
 
         // Identical Caddy output is not validated, written or reloaded again.
@@ -309,6 +360,119 @@ enum ProcessControllerTests {
             check(jobs.startedPorts == [4301, 4302] && !controller.isProjectRunning(original), "an edit queued behind a stop does not restart the project")
         }
 
+        // A failed unload may leave a login job in the other build with no listener.
+        // Its old port must stay identifiable, even after reopening Nest.
+        do {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nest-job-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            func openStore(readOnly: Bool = false) -> SiteStore {
+                SiteStore(dataDirectory: directory, defaults: AppSettings(), runOneTimeMigrations: false,
+                          credentialStore: MemoryCredentialStore(), readOnly: readOnly)
+            }
+            let store = openStore()
+            let original = store.addProject(name: "Portal", hostname: "portal.test", directory: directory.path, port: 3999, command: "bun run dev")
+            var edited = original
+            edited.port = 4002
+            let jobs = FakeJobs()
+            jobs.installInactiveJob(port: original.port, refuseUnload: true)
+            jobs.gate.signal()
+            var hooks = inertHooks()
+            hooks.projectLifecycle = { jobs.service() }
+            let controller = ProcessController(hooks: hooks)
+            controller.restartProject(from: original, to: edited)
+            await waitFor { !controller.isProjectBusy(original) }
+            check(jobs.startedPorts.isEmpty && controller.projectError(for: original.id)?.contains("denied") == true,
+                  "a silent port does not make a failed unload successful")
+            do {
+                try await controller.saveProjectEdit(edited, store: store)
+                check(false, "editing an installed job must report its failed unload")
+            } catch {
+                check(error.localizedDescription.contains("denied") && controller.hasProjectJob(original),
+                      "a failed unload retains the error and the Stop action")
+            }
+            check(store.appProjects == [original] && openStore(readOnly: true).appProjects.first?.port == 3999 && jobs.startedPorts.isEmpty,
+                  "the old port remains saved for retry and the replacement never starts")
+            jobs.installInactiveJob(port: original.port, refuseUnload: false, foreignListener: 909)
+            try await controller.saveProjectEdit(edited, store: store)
+            await waitFor { !controller.isProjectBusy(edited) }
+            check(jobs.startedPorts == [4002] && controller.isProjectRunning(edited) && openStore(readOnly: true).appProjects.first?.port == 4002,
+                  "retry unloads the old job, persists the new port and starts it despite a foreign listener on the old port")
+            check(jobs.listeners(3999) == [909], "moving ports never stops the unrelated listener")
+            let path = directory.appendingPathComponent("projects.json")
+            let saved = directory.appendingPathComponent("saved.json")
+            try FileManager.default.moveItem(at: path, to: saved)
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+            var unsaved = edited
+            unsaved.port = 4003
+            do {
+                try await controller.saveProjectEdit(unsaved, store: store)
+                check(false, "an unwritable edit must fail")
+            } catch {
+                await waitFor { !controller.isProjectBusy(edited) }
+                check(jobs.startedPorts == [4002, 4002] && controller.isProjectRunning(edited) && store.appProjects.first?.port == 4002,
+                      "failure to save after unload restarts only the original definition")
+            }
+        } catch { check(false, "project edit fixture: \(error)") }
+
+        do {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nest-fix-port-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data(#"[{"id":"legacy","name":"Legacy","hostname":"legacy.test","directory":"/tmp","port":8080,"command":"npm start"}]"#.utf8)
+                .write(to: directory.appendingPathComponent("projects.json"))
+            let store = SiteStore(dataDirectory: directory, defaults: AppSettings(), runOneTimeMigrations: false)
+            let controller = ProcessController(hooks: inertHooks())
+            var project = store.appProjects[0]
+            controller.startProject(project)
+            await waitFor { !controller.isProjectBusy(project) }
+            check(controller.projectError(for: project.id)?.contains("reserved") == true, "old reserved port explains rejected start")
+            project.port = 3900
+            try await controller.saveProjectEdit(project, store: store)
+            check(controller.projectError(for: project.id) == nil, "fixing the port clears the previous validation error")
+        } catch { check(false, "corrected port fixture: \(error)") }
+
+        do {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nest-recover-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let original = #"{"id":"portal","name":"Portal","hostname":"portal.test","directory":"/tmp","port":3999,"command":"bun run dev"}"#
+            let damaged = Data("[\(original),{}]".utf8)
+            let projects = directory.appendingPathComponent("projects.json")
+            let backup = directory.appendingPathComponent("replacement.json")
+            try damaged.write(to: projects)
+            let store = SiteStore(dataDirectory: directory, defaults: AppSettings(), runOneTimeMigrations: false,
+                                  credentialStore: MemoryCredentialStore())
+            let jobs = FakeJobs()
+            jobs.installInactiveJob(port: 3999, refuseUnload: true)
+            var hooks = inertHooks()
+            hooks.projectLifecycle = { jobs.service() }
+            let controller = ProcessController(hooks: hooks)
+            func restore(_ json: String) throws {
+                try Data(json.utf8).write(to: backup)
+                try store.recoverRecords(.projects, from: backup, projectInUse: controller.projectInUse)
+            }
+            guard let project = store.appProjects.first else { throw ConfigurationFailure("missing readable project") }
+            controller.stopProject(project)
+            await waitFor { !controller.isProjectBusy(project) }
+            check(controller.projectError(for: project.id)?.contains("denied") == true, "unload failed before recovery")
+            for record in ["", original.replacingOccurrences(of: "3999", with: "4002"),
+                           original.replacingOccurrences(of: "/tmp", with: "/other"),
+                           original.replacingOccurrences(of: "bun run dev", with: "npm start")] {
+                do {
+                    try restore("[\(record)]")
+                    check(false, "recovery must not orphan the original job")
+                } catch {
+                    let untouched = try Data(contentsOf: projects) == damaged
+                    check(error.localizedDescription.contains("Stop Portal") && store.appProjects == [project] &&
+                          store.skippedRecords[.projects] == [2] && untouched, "a blocked recovery preserves both disk and the old row")
+                }
+            }
+            let renamed = original.replacingOccurrences(of: "Portal", with: "My Portal")
+            try restore("[\(renamed)]")
+            check(store.appProjects.first?.name == "My Portal" && store.skippedRecords[.projects] == nil,
+                  "restoring updated metadata leaves the launch definition alone")
+        } catch { check(false, "project recovery fixture: \(error)") }
+
         // Public reachability retries ride out a connector restart, and stop when routes change.
         do {
             var probes: [RouteHealth] = [.httpError(530), .httpError(503), .reachable(200)]
@@ -388,6 +552,16 @@ private final class FakeJobs: @unchecked Sendable {
     private var ports: [Int: Int32] = [:]
     private var jobs: [String: (pid: Int32, port: Int)] = [:]
     private var started: [Int] = []
+    private var inactivePort: Int?
+    private var refuseUnload = false
+
+    func installInactiveJob(port: Int, refuseUnload: Bool, foreignListener: Int32? = nil) {
+        lock.withLock {
+            inactivePort = port
+            self.refuseUnload = refuseUnload
+            ports[port] = foreignListener
+        }
+    }
 
     var startedPorts: [Int] { lock.withLock { started } }
     func listeners(_ port: Int) -> [Int32] { lock.withLock { ports[port].map { [$0] } ?? [] } }
@@ -396,10 +570,17 @@ private final class FakeJobs: @unchecked Sendable {
         ProjectLifecycleService(
             listeners: { self.listeners($0) },
             ownedPIDs: { label in self.lock.withLock { self.jobs[label].map { [$0.pid] } ?? [] } },
-            compatibleLabels: { _ in [] },
-            isAgentInstalled: { _ in false },
+            compatibleLabels: { plan in self.lock.withLock { self.inactivePort == plan.port ? ["other.build"] : [] } },
+            isAgentInstalled: { label in self.lock.withLock { label == "other.build" && self.inactivePort != nil } },
             startAgent: { self.start($0) },
             stopAgent: { label in
+                if label == "other.build" {
+                    return self.lock.withLock {
+                        if self.refuseUnload { return .init(status: 1, output: "denied") }
+                        self.inactivePort = nil
+                        return .init(status: 0, output: "")
+                    }
+                }
                 self.lock.withLock { if let job = self.jobs.removeValue(forKey: label) { self.ports[job.port] = nil } }
                 return .init(status: 0, output: "")
             },

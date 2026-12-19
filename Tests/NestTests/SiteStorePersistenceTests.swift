@@ -138,6 +138,30 @@ enum SiteStorePersistenceTests {
              "status": status, "createdAt": createdAt, "updatedAt": "2026-09-30T10:00:00Z"]
         }
 
+        // Partial envelopes and unrelated objects must not fall through to AppSettings defaults.
+        do {
+            let directory = temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let url = directory.appendingPathComponent("settings.json")
+            let defaults = AppSettings(runtimePaths: RuntimePaths(frankenphpBinary: "/fixture/frankenphp"), hasDetectedRuntimePaths: true)
+            let inputs = [
+                #"{"schemaVersion":1,"savedAt":"2026-09-30T10:00:00Z","caddyConfigDirectory":"/old"}"#,
+                #"{"payload":{"caddyConfigDirectory":"/custom"},"savedAt":"2026-09-30T10:00:00Z","hasDetectedRuntimePaths":true}"#,
+                #"{"schemaVersion":1,"savedAt":"2026-09-30T10:00:00Z","payload":{}}"#,
+                #"{"schemaVersion":1,"savedAt":"2026-09-30T10:00:00Z","payload":{"unrelated":true}}"#,
+                #"{"unrelated":true}"#, #"{}"#
+            ]
+            for input in inputs {
+                let bytes = Data(input.utf8)
+                try bytes.write(to: url)
+                let store = SiteStore(dataDirectory: directory, defaults: defaults, runOneTimeMigrations: false)
+                assert(store.unreadableFiles.contains(.settings), "an incomplete envelope or unknown settings object is protected")
+                assert(store.caddyConfigurationError != nil && store.tunnelConfigurationError != nil, "damaged settings block both applies")
+                assert(try Data(contentsOf: url) == bytes, "damaged settings survive startup unchanged")
+            }
+        } catch { fail("settings envelope protection", error) }
+
         // The one-time Mind import never runs while the Keychain token is unknown (it could never
         // record completion), runs once otherwise, and only fills empty Cloudflare fields.
         do {
@@ -182,6 +206,114 @@ enum SiteStorePersistenceTests {
             assert(reopened.settings.hasCompletedMindMigration && reopened.appProjects.first?.port == 4000,
                    "a completed Mind migration does not re-run over later edits")
         } catch { fail("Mind migration", error) }
+
+        // A live ingress restriction must survive the startup merge with active Mind records.
+        do {
+            let root = temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let mind = root.appendingPathComponent("mind")
+            let data = mind.appendingPathComponent("data")
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+            let config = mind.appendingPathComponent("config.yml")
+            try """
+            ingress:
+              - hostname: app.example.com
+                path: ^/api
+                service: http://localhost:3000
+              - hostname: ssh.example.com
+                service: ssh://localhost:22
+              - service: http_status:404
+            """.write(to: config, atomically: true, encoding: .utf8)
+            try """
+            {"sites":[
+                {"kind":"app","subdomain":"app","publicDomain":"example.com","localDomain":"app.example.com","port":3000},
+                {"kind":"app","subdomain":"SSH ","publicDomain":" EXAMPLE.com.","localDomain":"ssh.example.com","port":3001},
+                {"kind":"app","subdomain":"api","publicDomain":"example.com","localDomain":"api.example.com","port":3002,"path":"^/api"}
+            ]}
+            """.write(to: data.appendingPathComponent("sites.json"), atomically: true, encoding: .utf8)
+            let settings = AppSettings(cloudflareSettings: CloudflareSettings(configPath: config.path), mindProjectDirectory: mind.path)
+            let store = SiteStore(dataDirectory: root.appendingPathComponent("nest"), defaults: settings, credentialStore: MemoryCredentialStore())
+            assert(store.settings.hasCompletedMindMigration && store.tunnelRoutes.count == 3, "the restricted routes remain available to inspect")
+            assert(!store.tunnelRoutes.contains(where: \.active), "neither source can widen restricted routes to whole hostnames")
+            for route in store.tunnelRoutes {
+                assert(store.persistenceErrors.contains { $0.contains(route.publicHostname) }, "startup reports the disabled host in Storage")
+            }
+        } catch { fail("Mind restricted route migration", error) }
+
+        // Generated YAML has no link metadata. Reimporting it must not convert an
+        // existing link to a fixed origin or bring a disabled route back online.
+        do {
+            let root = temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let data = root.appendingPathComponent("data")
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+            let config = root.appendingPathComponent("config.yml")
+            let settings = AppSettings(runtimePaths: RuntimePaths(frankenphpBinary: "/fixture/frankenphp"),
+                cloudflareSettings: CloudflareSettings(tunnelName: "test", configPath: config.path, credentialsFilePath: "/tmp/test.json"),
+                mindProjectDirectory: root.path, hasDetectedRuntimePaths: true)
+            let nest = root.appendingPathComponent("nest")
+            let initial = SiteStore(dataDirectory: nest, defaults: settings, runOneTimeMigrations: false)
+            let project = initial.addProject(name: "Portal", hostname: "portal.example.com", directory: "/tmp", port: 3200, command: "npm start")
+            let route = TunnelRoute(kind: .app, subdomain: "api", publicDomain: "example.com", localDomain: project.hostname,
+                                    originPort: project.port, linkedProjectID: project.id, linkMode: .linked)
+            var disabled = TunnelRoute(kind: .app, subdomain: "off", publicDomain: "example.com", localDomain: "off.example.com",
+                                       originPort: 3500, linkMode: .manual)
+            let renderer = TunnelConfigRenderer(settings: settings.cloudflareSettings)
+            try renderer.render(routes: [route, disabled], sites: [], projects: [project]).write(to: config, atomically: true, encoding: .utf8)
+            disabled.active = false
+            assert(initial.replaceTunnelRoutes([route, disabled]), "existing route fixture saved")
+            try Data(#"[{"id":"mind","name":"Portal","hostname":"portal.example.com","port":3400,"updatedAt":"2026-12-19T13:00:00.123Z"}]"#.utf8)
+                .write(to: data.appendingPathComponent("projects.json"))
+            let migrated = SiteStore(dataDirectory: nest, defaults: settings, credentialStore: MemoryCredentialStore())
+            assert(migrated.settings.hasCompletedMindMigration && migrated.appProjects.first?.port == 3400, "project updated without Mind sites.json")
+            assert(migrated.tunnelRoute(forHostname: "api.example.com")?.linkedProjectID == project.id, "live YAML keeps the saved project link")
+            assert(migrated.tunnelRoute(forHostname: "off.example.com")?.active == false, "live YAML cannot re-enable a disabled Nest route")
+            let active = renderer.resolvedRoutes(routes: migrated.tunnelRoutes, sites: [], projects: migrated.appProjects)
+            assert(active.count == 1 && active.first?.service == "http://localhost:3400", "the retained link follows the imported port")
+        } catch { fail("Mind live route link preservation", error) }
+
+        // Failed imports remain retryable. Merging a known hostname preserves its Nest ID
+        // and local settings, including the route reference after reopening the store.
+        do {
+            let root = temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let mind = root.appendingPathComponent("mind")
+            let data = mind.appendingPathComponent("data")
+            let nest = root.appendingPathComponent("nest")
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+            let projects = data.appendingPathComponent("projects.json")
+            let project = #"{"id":"mind-app","name":"API","hostname":"api.example.com","port":3400}"#
+            try Data("[\(project),{}]".utf8).write(to: projects)
+            let routes = #"{"sites":[{"kind":"app","subdomain":"api","publicDomain":"example.com","localDomain":"api.example.com","port":3400}]}"#
+            try Data(routes.utf8).write(to: data.appendingPathComponent("sites.json"))
+            let settings = AppSettings(runtimePaths: RuntimePaths(frankenphpBinary: "/fixture/frankenphp"),
+                cloudflareSettings: CloudflareSettings(configPath: mind.appendingPathComponent("missing.yml").path),
+                mindProjectDirectory: mind.path, hasDetectedRuntimePaths: true)
+            func launch(_ migrate: Bool = true) -> SiteStore {
+                SiteStore(dataDirectory: nest, defaults: settings, runOneTimeMigrations: migrate, credentialStore: MemoryCredentialStore())
+            }
+            let initial = launch(false)
+            let local = initial.addProject(name: "Existing", hostname: "api.example.com", directory: "/tmp/api",
+                                           port: 3200, command: "npm start", localDomain: "api.test")
+            let paused = launch()
+            assert(!paused.settings.hasCompletedMindMigration && paused.tunnelRoutes.isEmpty, "malformed projects abort the whole migration")
+            assert(paused.persistenceErrors.contains { $0.contains("projects.json") }, "the failing source file is identified")
+            assert(paused.appProjects.first?.port == 3200, "failed migration leaves the existing project alone")
+            try Data("[\(project)]".utf8).write(to: projects)
+            let retried = launch()
+            assert(retried.settings.hasCompletedMindMigration && retried.appProjects.count == 1, "repairing the input retries the migration")
+            assert(retried.appProjects.first?.port == 3400 && retried.appProjects.first?.id == local.id, "matching by hostname retains the local ID")
+            assert(retried.appProjects.first?.localDomain == "api.test" && retried.appProjects.first?.command == local.command
+                   && retried.appProjects.first?.directory == local.directory, "a partial Mind record preserves local project fields")
+            let route = retried.tunnelRoutes.first
+            assert(route?.active == true && route?.linkedProjectID == local.id, "the route stays active and follows the retained project")
+            try Data("[{}]".utf8).write(to: projects)
+            let reopened = launch()
+            assert(reopened.persistenceErrors.isEmpty && reopened.appProjects.count == 1 && reopened.tunnelRoutes.count == 1,
+                   "the completed migration never rereads the source")
+            assert(reopened.tunnelRoutes.first?.active == true && reopened.tunnelRoutes.first?.linkedProjectID == local.id,
+                   "the remapped project link persists")
+        } catch { fail("Mind migration retry and ID reconciliation", error) }
 
         // Legacy imports skip sites Caddy cannot serve, and an invalid or conflicting site cannot be switched on.
         do {

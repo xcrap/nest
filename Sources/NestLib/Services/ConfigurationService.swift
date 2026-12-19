@@ -159,19 +159,33 @@ public actor ConfigurationService {
         var mappings: [(live: String, staged: String)] = []
         for name in ["snippets", "security.conf", "overrides"] {
             let live = config + "/" + name
-            // The snippets directory is required (it holds php-app); the others are optional.
-            guard name == "snippets" || fm.fileExists(atPath: live) else { continue }
-            try fm.copyItem(atPath: live, toPath: directory.path + "/" + name)
-            mappings.append((live, directory.path + "/" + name))
+            let staged = directory.appendingPathComponent(name)
+            // Copy the contents of linked directories. Copying a symlink would write the
+            // draft through it to the original before validation, backup or conflict checks.
+            if name == "snippets" || fm.fileExists(atPath: live) {
+                try fm.copyItem(at: URL(fileURLWithPath: live).resolvingSymlinksInPath(), to: staged)
+            }
+            // Redirect the wildcard even when creating the first override.
+            mappings.append((live, staged.path))
+            // Existing Caddyfiles can use both spellings when the configured
+            // directory ends in a slash, e.g. /etc/snippets and /etc//overrides.
+            if settings.caddyConfigDirectory != config {
+                mappings.append((settings.caddyConfigDirectory + "/" + name, staged.path))
+            }
         }
-        let stagedPath = path.hasPrefix(config + "/")
-            ? directory.path + "/" + String(path.dropFirst(config.count + 1))
-            : directory.path + "/external/" + (path as NSString).lastPathComponent
+        let relative = path.hasPrefix(config + "/")
+            ? String(path.dropFirst(config.count + 1)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            : "external/" + (path as NSString).lastPathComponent
+        let draft = directory.appendingPathComponent(relative)
+        guard !relative.split(separator: "/").contains(".."),
+              draft.resolvingSymlinksInPath().path.hasPrefix(directory.resolvingSymlinksInPath().path + "/") else {
+            throw ConfigurationFailure("Cannot safely stage this file. Check the links in your Caddy configuration directory.")
+        }
         if !mappings.contains(where: { path == $0.live || path.hasPrefix($0.live + "/") }) {
-            mappings.append((path, stagedPath))
+            mappings.append((path, draft.path))
         }
-        try fm.createDirectory(atPath: (stagedPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        try content.write(toFile: stagedPath, atomically: true, encoding: .utf8)
+        try fm.createDirectory(at: draft.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try content.write(to: draft, atomically: true, encoding: .utf8)
         let files = fm.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey])
         while let file = files?.nextObject() as? URL {
             if (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
@@ -180,10 +194,38 @@ public actor ConfigurationService {
                 if redirected != text { try redirected.write(to: file, atomically: true, encoding: .utf8) }
             }
         }
-        try await validateCaddy(Self.redirectingPaths(in: active, mappings), binary: settings.runtimePaths.frankenphpBinary)
+        var candidate = Self.redirectingPaths(in: active, mappings)
+        // Caddy defers parsing snippet bodies until they are imported. Exercise dormant
+        // PHP support files in a validation-only host, never in the saved or reloaded config.
+        let probeHost = "nest-validation-\(UUID().uuidString.lowercased()).test"
+        // A security header may depend on matchers declared by the PHP template.
+        // Use the real template when it imports this file, including for a dormant site.
+        let usesTemplate = relative == "snippets/php-app" || (relative == "security.conf" &&
+            Self.importsSecurityFile(draft, in: directory.appendingPathComponent("snippets/php-app")))
+        if usesTemplate {
+            if !active.contains("\nimport php-app ") {
+                let root = NestValidation.caddyfileArgument(directory.path)
+                candidate += "\nimport php-app \(probeHost) \(root) \(root)\n"
+            }
+        } else if relative == "security.conf" {
+            candidate += "\n\(probeHost) {\n    import \(NestValidation.caddyfileArgument(draft.path))\n}\n"
+        }
+        try await validateCaddy(candidate, binary: settings.runtimePaths.frankenphpBinary)
         let reload = self.reload
         try await commit(content: content, path: path, baseline: baseline, apply: running ? { _ in try await reload(active) } : nil)
         return running ? "Saved and applied" : "Saved • FrankenPHP stopped"
+    }
+
+    private static func importsSecurityFile(_ file: URL, in snippet: URL) -> Bool {
+        guard let text = try? String(contentsOf: snippet, encoding: .utf8) else { return false }
+        let paths = [NestValidation.caddyfileArgument(file.path), file.path, "../security.conf", "\"../security.conf\""]
+        return text.split(whereSeparator: \.isNewline).contains { line in
+            let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard parts.count == 2, parts[0] == "import" else { return false }
+            return paths.contains { path in
+                parts[1] == path || (parts[1].hasPrefix(path) && parts[1].dropFirst(path.count).first?.isWhitespace == true)
+            }
+        }
     }
 
     /// Replaces each live path with its staged copy only where it appears as a whole path, or as

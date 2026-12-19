@@ -50,6 +50,10 @@ enum ProjectLaunchPlannerTests {
         )
         for command in ["PORT=4000 bun run dev", "NODE_ENV=dev PORT='4000' npm start",
                         "env PORT=4000 node index.js", "PORT=4000 bun run dev --port \"$PORT\"",
+                        "PORT=4000 DIR=\"$HOME\" npm start", "PATH=$HOME/bin:$PATH PORT=4000 npm start",
+                        "DIR=$(printf x) PORT=4000 npm start", "DIR=$(echo $(pwd)) PORT=4000 npm start",
+                        "DIR=`printf x` PORT=4000 npm start", "DIR=${HOME:-a b} PORT=4000 npm start",
+                        "PORT=$PORT PORT=4000 npm start",
                         "export PORT=4000; npm run dev", "PORT=invalid node index.js"] {
             changed.command = command
             let bad = ProjectLaunchPlanner.plan(for: changed, launchPath: "/usr/bin")
@@ -61,9 +65,28 @@ enum ProjectLaunchPlannerTests {
             }
         }
         for command in ["PORT=3999 npm start", "PORT=4000 PORT=3999 npm start",
+                        "PORT=4000 PORT=\"$PORT\" npm start", "PATH=$HOME/bin:$PATH npm start PORT=4000",
+                        "DIR=$(printf PORT=4000) npm start", "PORT=$(printf 4000) npm start",
                         "node app.js PORT=4000", "echo 'PORT=4000'", "PORT=\"$PORT\" npm start"] {
             changed.command = command
             assert(NestValidation.projectIssues(changed).isEmpty, "matching, dynamic or nonassignment PORT in \(command)")
+        }
+
+        changed.command = "bun run dev"
+        var unloaded = false
+        let legacy = ProjectLifecycleService(
+            listeners: { _ in [] }, ownedPIDs: { _ in [] }, compatibleLabels: { _ in [] },
+            isAgentInstalled: { _ in !unloaded }, stopAgent: { _ in unloaded = true; return .init(status: 0, output: "") }
+        )
+        for port in [-1, 0, 80, 443, 8080, 8443, 2019, 3306, 5354, 65536] {
+            changed.port = port
+            let bad = ProjectLaunchPlanner.plan(for: changed, launchPath: "/usr/bin")
+            let form = try? ProjectPortChecker.check(port: port, projects: [], listeners: { _ in [:] })
+            assert(bad.portIssue != nil && bad.portIssue == form?.issue, "form and start both reject port \(port)")
+            assert(lifecycle.start(bad, timeout: 0).error == bad.portIssue, "invalid port \(port) rejected before bootstrap")
+            unloaded = false
+            let stopped = legacy.stop(bad, timeout: 0)
+            assert(unloaded && !stopped.running && stopped.error == nil, "old job on port \(port) can still be removed")
         }
 
         return (passed, failed)

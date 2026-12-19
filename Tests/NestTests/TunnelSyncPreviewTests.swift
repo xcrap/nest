@@ -210,6 +210,21 @@ enum TunnelSyncPreviewTests {
             await settle()
             check(publications == 2 && controller.tunnelReview?.preview.hasRemoteRoutes == true,
                   "switching to a populated target pauses even an additive change")
+
+            // A start on an already matching tunnel still runs DNS and the connector.
+            // Only a successful ingress change can allow later additions without review.
+            if let review = controller.tunnelReview { controller.cancelTunnelReview(review.id) }
+            PreviewProtocol.reset(Array(repeating: result([appRule, shopRule, fallback]), count: 2))
+            controller.applyTunnels(store: store, start: true)
+            await settle()
+            check(publications == 3 && controller.tunnelReview == nil,
+                  "starting with matching remote rules needs no replacement review")
+            _ = store.addTunnelRoute(TunnelRoute(kind: .app, subdomain: "new", publicDomain: "example.com",
+                                                 localDomain: "new.test", originPort: 4000))
+            controller.markTunnelsPending(store: store, automaticallyApply: true)
+            await settle()
+            check(publications == 3 && controller.tunnelReview?.preview.changes.map(\.kind) == [.add],
+                  "the first addition after a no change sync must still wait for review")
         }
         await controllerTests()
         return (passed, failed)

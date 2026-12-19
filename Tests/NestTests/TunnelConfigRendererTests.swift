@@ -78,6 +78,48 @@ enum TunnelConfigRendererTests {
             assert(content.contains("credentials-file: \"/Users/test/Cloudflare Files/abc.json\""), "should quote paths with spaces")
         }
 
+        // Auto Detect must round trip the same metadata the renderer writes.
+        do {
+            let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: home) }
+            let folder = home.appendingPathComponent(".cloudflared")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let config = folder.appendingPathComponent("config.yml")
+            let original = CloudflareSettings(
+                tunnelName: #"Local Server "QA" \ tunnel: #1"#,
+                configPath: config.path,
+                credentialsFilePath: #"/tmp/Local Server "QA" \ Files/abc.json"#
+            )
+            let document = TunnelConfigRenderer(settings: original).render(routes: [], sites: [], projects: [])
+            try document.write(to: config, atomically: true, encoding: .utf8)
+            let detected = CloudflareSettings.detectDefaults(homeDirectory: home.path)
+            assert(detected.tunnelName == original.tunnelName, "Auto Detect restores quotes and backslashes in a name")
+            assert(detected.credentialsFilePath == original.credentialsFilePath && detected.tunnelId == "abc",
+                   "Auto Detect restores the credentials path before extracting the ID")
+            assert(TunnelConfigRenderer(settings: detected).render(routes: [], sites: [], projects: []) == document,
+                   "re-rendering detected YAML does not add another layer of quotes")
+
+            try """
+            tunnel: 'Owner''s #1' # inline comment
+            credentials-file: "/tmp/Cloud Files/abc.json" # path
+            """.write(to: config, atomically: true, encoding: .utf8)
+            let commented = CloudflareSettings.detectDefaults(homeDirectory: home.path)
+            assert(commented.tunnelName == "Owner's #1" && commented.credentialsFilePath == "/tmp/Cloud Files/abc.json",
+                   "Auto Detect handles comments outside single and double quotes")
+            try Data("{}".utf8).write(to: folder.appendingPathComponent("unrelated.json"))
+            try "tunnel: other\ncredentials-file: \"missing closing quote\n".write(to: config, atomically: true, encoding: .utf8)
+            let malformed = CloudflareSettings.detectDefaults(homeDirectory: home.path)
+            assert(detected.mergingDetected(malformed) == detected, "malformed YAML cannot switch Auto Detect to an unrelated tunnel")
+            try "tunnel: example\n".write(to: config, atomically: true, encoding: .utf8)
+            assert(CloudflareSettings.detectDefaults(homeDirectory: home.path).tunnelId == "unrelated",
+                   "one credential remains discoverable when the key is absent")
+            try Data("{}".utf8).write(to: folder.appendingPathComponent("another.json"))
+            assert(CloudflareSettings.detectDefaults(homeDirectory: home.path).tunnelId.isEmpty,
+                   "Auto Detect does not guess among multiple credential files")
+        } catch {
+            assert(false, "Auto Detect fixture failed: \(error)")
+        }
+
         // Test: validation rejects unresolved active routes.
         do {
             let routes = [

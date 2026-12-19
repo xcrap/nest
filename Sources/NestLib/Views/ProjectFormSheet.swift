@@ -28,6 +28,7 @@ public struct ProjectFormSheet: View {
     @State private var errorMessage: String?
     @State private var suggestedPort: Int?
     @State private var portAction: PortAction?
+    @State private var saving = false
     @FocusState private var focusedField: Field?
 
     private enum PortAction { case suggest, save }
@@ -85,7 +86,7 @@ public struct ProjectFormSheet: View {
             actionTitle: isEditing ? "Save Changes" : "Add Project",
             canSave: canSave,
             error: errorMessage,
-            pending: portAction == nil ? nil : "Checking ports…",
+            pending: saving ? "Saving project…" : (portAction == nil ? nil : "Checking ports…"),
             suggestion: suggestedPort.map { "Use \($0)" },
             useSuggestion: {
                 guard let suggestedPort else { return }
@@ -149,6 +150,8 @@ public struct ProjectFormSheet: View {
                 }
             }
         }
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
         .onAppear {
             if case .edit(let project) = mode {
                 name = project.name
@@ -205,14 +208,14 @@ public struct ProjectFormSheet: View {
                 errorMessage = issue
                 suggestedPort = result.suggestion
             } else {
-                save(port: parsedPort)
+                try await save(port: parsedPort)
             }
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    private func save(port parsedPort: Int) {
+    private func save(port parsedPort: Int) async throws {
         let normalizedHostname = NestValidation.normalizedDomain(hostname)
         let localDomain = NestValidation.normalizedLocalDomain(self.localDomain)
         // Accept "~/…" as typed; services need the expanded path.
@@ -260,25 +263,15 @@ public struct ProjectFormSheet: View {
                 return
             }
         case .edit(var project):
-            let previous = store.project(id: project.id) ?? project
             project.name = name
             project.hostname = normalizedHostname
-            project.directory = directory
+            project.directory = directory.trimmingCharacters(in: .whitespacesAndNewlines)
             project.port = parsedPort
-            project.command = command
+            project.command = command.trimmingCharacters(in: .whitespacesAndNewlines)
             project.localDomain = localDomain
-            // Never restart onto a definition that did not reach disk: the next launch would load the old one.
-            guard store.updateProject(project) else {
-                errorMessage = store.saveError(.projects) ?? store.saveError(.tunnelRoutes) ?? "Could not save the project."
-                return
-            }
-            // A running project keeps its old port/command until restarted; do it now so the
-            // status and tunnel routes match what is actually serving.
-            if let updated = store.project(id: project.id),
-               processController.isProjectRunning(previous) || processController.hasProjectJob(previous),
-               updated.port != previous.port || updated.command != previous.command || updated.directory != previous.directory {
-                processController.restartProject(from: previous, to: updated)
-            }
+            saving = true
+            defer { saving = false }
+            try await processController.saveProjectEdit(project, store: store)
         }
 
         dismiss()

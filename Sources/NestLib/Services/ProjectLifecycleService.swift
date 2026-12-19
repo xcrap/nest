@@ -126,7 +126,13 @@ public struct ProjectLifecycleService {
     /// shutting down and holding the port. Wait for the processes it ran to exit, then
     /// escalate (SIGTERM, then SIGKILL) against those recorded processes only.
     public func stop(_ plan: ProjectLaunchPlan, timeout: TimeInterval = 5,
-                     terminateGrace: TimeInterval = 2, killGrace: TimeInterval = 1) -> ProjectRuntimeState {
+                     terminateGrace: TimeInterval = 2, killGrace: TimeInterval = 1,
+                     reportingPortConflict: Bool = true) -> ProjectRuntimeState {
+        // A foreign listener is useful feedback on a normal Stop, but does not prevent
+        // moving the project to a different port or deleting it once our jobs are gone.
+        func afterUnload() -> ProjectRuntimeState {
+            reportingPortConflict ? state(plan) : .init(running: false)
+        }
         var labels: [String] = []
         var recorded: [ProcessIdentity] = []
         for label in managedLabels(plan).sorted() {
@@ -135,7 +141,7 @@ public struct ProjectLifecycleService {
             labels.append(label)
             recorded += pids.sorted().compactMap(processIdentity)
         }
-        guard !labels.isEmpty else { return state(plan) }
+        guard !labels.isEmpty else { return afterUnload() }
         for label in labels {
             let result = stopAgent(label)
             guard result.status == 0 else { return .init(running: state(plan).running, error: "Could not stop \(plan.projectName): \(result.output)") }
@@ -143,17 +149,28 @@ public struct ProjectLifecycleService {
         func survivors() -> [ProcessIdentity] { recorded.filter { processIdentity($0.pid) == $0 } }
         func stopped() -> Bool { labels.allSatisfy { ownedPIDs($0).isEmpty } && survivors().isEmpty }
 
-        if waitUntil(timeout, stopped) { return state(plan) }
+        if waitUntil(timeout, stopped) { return afterUnload() }
         for signal in [(SIGTERM, terminateGrace), (SIGKILL, killGrace)] {
             let remaining = survivors()
             guard !remaining.isEmpty else { break }
             for process in remaining { signalProcess(process, signal.0) }
-            if waitUntil(signal.1, stopped) { return state(plan) }
+            if waitUntil(signal.1, stopped) { return afterUnload() }
         }
-        if stopped() { return state(plan) }
+        if stopped() { return afterUnload() }
         // launchd may have forgotten the job, but a process it ran still holds on.
         return .init(running: state(plan).running || !survivors().isEmpty,
                      error: "\(plan.projectName) is still running after the stop request.")
+    }
+
+    /// An inactive login job can fail to unload even when no process owns its port.
+    /// Changing the saved definition would lose the identity needed to retry that unload.
+    public func stopForChange(_ plan: ProjectLaunchPlan) -> ProjectRuntimeState {
+        let result = stop(plan, reportingPortConflict: false)
+        if result.error != nil || result.running { return result }
+        guard !hasInstalledAgent(plan) else {
+            return .init(running: false, error: "The login job for \(plan.projectName) is still installed. Stop it in Projects and retry.")
+        }
+        return result
     }
 
     /// Inactive jobs still launch at login, including those installed by the other build.

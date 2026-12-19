@@ -173,10 +173,11 @@ enum StorageApplyTests {
             for _ in 0..<100 where states.isEmpty { await Task.yield() }
             controller.applyCaddy(settings: defaults, sites: [], projects: [])
             await Task.yield()
-            check(states == [false] && probes == 0, "automatic requests still skip unchanged input")
+            check(states == [true] && probes == 1 && controller.frankenphpRunning,
+                  "the first automatic edit detects an already running server, then skips identical input")
             controller.applyCaddy(settings: defaults, sites: [], projects: [], force: true)
             for _ in 0..<100 where states.count < 2 { await Task.yield() }
-            check(states == [false, true] && probes == 1 && controller.frankenphpRunning, "Apply rechecks and reloads an unchanged configuration after an external start")
+            check(states == [true, true] && probes == 2 && controller.frankenphpRunning, "Apply rechecks and reloads an unchanged configuration")
         }
 
         // Saving unchanged content keeps the backup of the real previous version.
@@ -232,7 +233,98 @@ enum StorageApplyTests {
             check(stagedOverride.contains("import \(sibling)\n"), "a sibling directory sharing the prefix is not rewritten")
             check(!stagedOverride.isEmpty && !stagedOverride.contains("import \(config)/snippets/"), "the staged snippets directory is used")
             check(try String(contentsOfFile: override, encoding: .utf8) == edited, "a validated support file is saved")
+            settings.caddyConfigDirectory = config + "/"
+            let existing = renderer.render(sites: [], projects: []).replacingOccurrences(
+                of: config + "/overrides/", with: config + "//overrides/")
+            try existing.write(toFile: renderer.caddyfilePath, atomically: true, encoding: .utf8)
+            stagedOverride = ""
+            _ = try await service.saveCaddySupport(content: "# new draft", path: settings.caddyConfigDirectory + "/overrides/custom.caddy",
+                                                   settings: settings, running: false)
+            check(stagedOverride == "# new draft", "a trailing config slash still validates the draft instead of the previous override")
         } catch { check(false, "staged validation fixtures: \(error)") }
+
+        // Staging must never write through a directory symlink, including on rejected drafts.
+        for (folder, filename) in [("overrides", "custom.caddy"), ("snippets", "php-app")] {
+            do {
+                let config = root.appendingPathComponent("linked-\(folder)")
+                let linked = config.appendingPathComponent(folder)
+                let destination = root.appendingPathComponent("real-\(folder)")
+                try fm.createDirectory(at: config, withIntermediateDirectories: true)
+                try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+                try fm.createSymbolicLink(at: linked, withDestinationURL: destination)
+                let renderer = ConfigRenderer(configDirectory: config.path, frankenphpLogPath: "")
+                try renderer.writeAll(sites: [], projects: [])
+                let settings = AppSettings(runtimePaths: defaults.runtimePaths, caddyConfigDirectory: config.path)
+                let file = destination.appendingPathComponent(filename)
+                let path = linked.appendingPathComponent(filename).path
+                let backup = URL(fileURLWithPath: ConfigurationService.backupPath(for: path))
+                try fm.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("previous".utf8).write(to: backup)
+                try Data("original".utf8).write(to: file)
+                var duringValidation: Data?
+                let service = ConfigurationService(command: { _, _ in
+                    duringValidation = try? Data(contentsOf: file)
+                    return .init(status: 1, output: "rejected")
+                })
+                do {
+                    _ = try await service.saveCaddySupport(content: "invalid", path: path, settings: settings,
+                                                           running: false, baseline: .init("original"))
+                    check(false, "rejected draft in linked \(folder) must throw")
+                } catch {
+                    check(duringValidation == Data("original".utf8), "linked \(folder) is untouched during validation")
+                    check(try Data(contentsOf: file) == Data("original".utf8), "rejection leaves linked \(filename) intact")
+                    check(try Data(contentsOf: backup) == Data("previous".utf8), "rejection keeps prior backup for \(filename)")
+                }
+            } catch { check(false, "linked \(folder) fixtures: \(error)") }
+        }
+
+        // Proxy-only configurations never import php-app. A validation-only host must
+        // exercise the edited file without being written or reloaded.
+        for relative in ["security.conf", "snippets/php-app"] {
+            do {
+                let config = root.appendingPathComponent("dormant")
+                let renderer = ConfigRenderer(configDirectory: config.path, frankenphpLogPath: "")
+                let project = AppProject(name: "App", hostname: "app.example.com", directory: root.path,
+                                         port: 3900, localDomain: "app.test")
+                try renderer.writeAll(sites: [], projects: [project])
+                let active = try String(contentsOfFile: renderer.caddyfilePath, encoding: .utf8)
+                let settings = AppSettings(runtimePaths: defaults.runtimePaths, caddyConfigDirectory: config.path)
+                let path = config.appendingPathComponent(relative).path
+                let original = try String(contentsOfFile: path, encoding: .utf8)
+                var candidate = "", reloaded = ""
+                var reject = true
+                let validator = ConfigurationService(command: { _, arguments in
+                    candidate = (try? String(contentsOfFile: arguments[2], encoding: .utf8)) ?? ""
+                    let exercised = candidate.contains("import php-app ")
+                    return .init(status: reject && exercised ? 1 : 0, output: "invalid support file")
+                }, reload: { reloaded = $0 })
+                do {
+                    _ = try await validator.saveCaddySupport(content: "bad", path: path, settings: settings, running: true)
+                    check(false, "invalid dormant \(relative) must be rejected")
+                } catch {
+                    check(candidate.contains("nest-validation-") && reloaded.isEmpty, "only the validator receives the probe for \(relative)")
+                    check(try String(contentsOfFile: path, encoding: .utf8) == original, "invalid \(relative) stays out of the config")
+                }
+                reject = false
+                _ = try await validator.saveCaddySupport(content: original + "\n", path: path, settings: settings, running: true)
+                check(try String(contentsOfFile: renderer.caddyfilePath, encoding: .utf8) == active && reloaded == active,
+                      "saving \(relative) keeps the probe out of disk and reload content")
+                if relative == "security.conf" {
+                    let site = Site(name: "App", domain: "php.test", rootPath: config.path, documentRoot: ".", status: .running)
+                    try renderer.writeAll(sites: [site], projects: [])
+                    _ = try await validator.saveCaddySupport(content: original, path: path, settings: settings, running: false)
+                    check(!candidate.contains("nest-validation-") && candidate.contains("import php-app "),
+                          "enabled sites exercise security.conf in their own matcher context")
+                    try "(php-app) {\n {args[0]} {\n respond 200\n }\n}".write(
+                        to: config.appendingPathComponent("snippets/php-app"), atomically: true, encoding: .utf8)
+                    _ = try await validator.saveCaddySupport(content: original, path: path, settings: settings, running: false)
+                    check(candidate.contains("nest-validation-") && candidate.contains("/security.conf\"") && !candidate.contains(path),
+                          "a template without a security import falls back to a standalone staged check")
+                    try renderer.phpAppSnippet.write(to: config.appendingPathComponent("snippets/php-app"), atomically: true, encoding: .utf8)
+                }
+            } catch { check(false, "dormant \(relative) fixtures: \(error)") }
+        }
+
         do {
             let config = root.appendingPathComponent("etc")
             let path = config.appendingPathComponent("overrides/custom.caddy").path

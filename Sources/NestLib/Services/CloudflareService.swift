@@ -156,6 +156,10 @@ public enum CloudflareService {
         guard settings.hasAPIConfiguration else { throw CloudflareServiceError.missingAPIConfiguration }
         let issues = identifierIssues(settings, zone: zone, tunnel: tunnel)
         guard issues.isEmpty else { throw CloudflareServiceError.invalidIdentifiers(issues) }
+        // DNS-only operations bypass the tunnel renderer but must target the same connector.
+        if let mismatch = NestValidation.tunnelDomainMismatch(settings) {
+            throw CloudflareServiceError.invalidIdentifiers([mismatch])
+        }
     }
 
     /// True when `hostname` is the zone apex or one of its subdomains.

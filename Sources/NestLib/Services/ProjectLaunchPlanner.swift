@@ -23,6 +23,11 @@ public struct ProjectLaunchPlan: Sendable {
 }
 
 public enum ProjectLaunchPlanner {
+    /// Only changes to the launchd definition require the current job to be removed.
+    public static func requiresRestart(from old: AppProject, to new: AppProject) -> Bool {
+        old.port != new.port || old.directory != new.directory || old.command != new.command
+    }
+
     public static func plan(for project: AppProject, launchPath: String = ProjectCommandResolver.launchPath()) -> ProjectLaunchPlan {
         let resolvedCommand = ProjectCommandResolver.resolve(
             command: project.command,
@@ -50,7 +55,7 @@ public enum ProjectLaunchPlanner {
                 standardErrorPath: project.logPath,
                 keepAlive: false
             ),
-            portIssue: NestValidation.commandPortIssue(project)
+            portIssue: ProjectPortChecker.launchIssue(for: project)
         )
     }
 
