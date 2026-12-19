@@ -128,7 +128,8 @@ private struct WorkspaceSidebar: View {
                     Spacer(minLength: 0)
                     WorkspaceIconButton(title: "Hide sidebar", icon: "sidebar.left") { visible = false }
                 }
-                .frame(height: compact ? 49 : 57)
+                .padding(.trailing, 4)
+                .frame(height: compact ? 36 : 44)
                 ScrollView {
                     VStack(alignment: .leading, spacing: compact ? 1 : 3) {
                         section("Workspace")
@@ -177,18 +178,17 @@ private struct SidebarUpdateButton: View {
             updateChecker?.checkForUpdates()
         } label: {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 7) {
+                HStack(spacing: 8) {
                     Image(nsImage: NSApp.applicationIconImage)
                         .resizable()
-                        .frame(width: 36, height: 36)
+                        .frame(width: 26, height: 26)
                     title
                 }
+                .padding(.leading, 8)
                 .fixedSize()
-                title.padding(.leading, 6)
+                title.padding(.leading, 12)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(hovered && updateChecker != nil ? 0.045 : 0), in: .rect(cornerRadius: 10))
+            .frame(minHeight: 32)
             .contentShape(.rect)
         }
         .buttonStyle(HeaderStyle())
@@ -200,18 +200,18 @@ private struct SidebarUpdateButton: View {
     }
 
     private var title: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("Nest").font(.system(size: 16, weight: .semibold))
-                if let version = Self.version {
-                    Text(version).font(.system(size: 11, weight: .medium))
-                        .monospacedDigit().foregroundStyle(Color.workspaceSecondary)
-                }
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text("Nest").font(.system(size: 15, weight: .semibold))
+            if let version = Self.version {
+                Text(version)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.workspaceSecondary)
             }
-            Text("Check for Updates")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(updateChecker == nil ? Color.workspaceSecondary : .workspaceAccent)
-                .underline(hovered && updateChecker != nil)
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(hovered ? Color.primary : .workspaceSecondary)
+                .opacity(updateChecker == nil ? 0 : 1)
         }
         .lineLimit(1)
     }

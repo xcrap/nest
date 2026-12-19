@@ -77,7 +77,7 @@ The app's **Environment** screen verifies all prerequisites with copy-pasteable 
 
 ## Updates
 
-Click **Check for Updates** under the Nest version at the top of the sidebar. With the sidebar hidden, choose **Nest → Check for Updates…** from the menu bar. Automatic checks are available in **Nest → Settings…**.
+Click the Nest version at the top of the sidebar to check for updates. With the sidebar hidden, choose **Nest → Check for Updates…** from the menu bar. Automatic checks are available in **Nest → Settings…**.
 
 ## App Data
 
