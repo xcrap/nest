@@ -76,6 +76,8 @@ enum RouteExplanationTests {
         disabled.status = .stopped
         let stale = RouteExplanation(hostname: site.domain, sites: [disabled], projects: [], routes: [], observation: observed)
         check(stale.rows.contains { $0.warning && $0.detail.contains("disabled") }, "warns if a disabled domain is still being served")
+        let publicOff = RouteExplanation(hostname: "preview.example.org", sites: [disabled], projects: [], routes: routes, observation: nil)
+        check(publicOff.rows.contains { $0.warning && $0.label == "Site" && $0.detail.contains("blank page") }, "warns when a public address points at a disabled site")
         let manual = TunnelRoute(kind: .app, subdomain: "custom", publicDomain: "example.org", localDomain: project.hostname,
                                  originPort: 8090, linkMode: .manual)
         let manualReport = RouteExplanation(hostname: manual.publicHostname, sites: [], projects: [project],

@@ -201,6 +201,87 @@ enum StorageApplyTests {
             }
         } catch { check(false, "unchanged save fixtures: \(error)") }
 
+        // The first backup survives every later change, including for people upgrading.
+        do {
+            let file = root.appendingPathComponent("first/editable.conf").path
+            try fm.createDirectory(atPath: (file as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            let service = ConfigurationService(command: { _, _ in .init(status: 0, output: "") }, reload: { _ in })
+            let first = ConfigurationService.firstBackupPath(for: file), previous = ConfigurationService.backupPath(for: file)
+            func text(_ path: String) throws -> String { try String(contentsOfFile: path, encoding: .utf8) }
+            check(first != previous && first.hasPrefix(root.path + "/"), "the first backup has its own file")
+            try await service.save(content: "created", path: file)
+            check(!fm.fileExists(atPath: first), "a new file has nothing to back up")
+            try "mine".write(toFile: file, atomically: true, encoding: .utf8)
+            for version in ["v1", "v2", "v3"] { try await service.save(content: version, path: file) }
+            check(try text(first) == "mine" && text(previous) == "v2", "later changes keep the original and the previous version")
+            try fm.removeItem(atPath: first)
+            try await service.save(content: "v4", path: file)
+            check(try text(first) == "v2" && text(previous) == "v3", "an older version's only backup becomes the first backup")
+
+            let documents = ConfigDocumentStore()
+            documents.load(path: file)
+            documents.restoreBackup(path: file, first: true)
+            check(documents.drafts[file]?.content == "v2" && documents.drafts[file]?.dirty == true, "the first backup loads as an unsaved draft")
+            documents.restoreBackup(path: file)
+            check(try documents.drafts[file]?.content == "v3" && text(file) == "v4", "restoring never writes by itself")
+        } catch { check(false, "first backup fixtures: \(error)") }
+
+        // Saving through a link into a dotfiles folder keeps the link.
+        do {
+            let service = ConfigurationService(command: { _, _ in .init(status: 0, output: "") }, reload: { _ in })
+            let config = root.appendingPathComponent("linked/etc"), dotfiles = root.appendingPathComponent("linked/dotfiles")
+            for folder in [config, dotfiles] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+            func isLink(_ path: String) -> Bool { (try? fm.destinationOfSymbolicLink(atPath: path)) != nil }
+            func text(_ url: URL) throws -> String { try String(contentsOf: url, encoding: .utf8) }
+
+            let target = dotfiles.appendingPathComponent("php.ini"), link = config.appendingPathComponent("php.ini").path
+            try "old".write(to: target, atomically: true, encoding: .utf8)
+            try fm.createSymbolicLink(atPath: link, withDestinationPath: "../dotfiles/php.ini")
+            try await service.save(content: "new", path: link)
+            check(try isLink(link) && text(target) == "new", "saving writes through a relative link")
+            check(try String(contentsOfFile: ConfigurationService.firstBackupPath(for: link), encoding: .utf8) == "old", "a linked file is backed up")
+            do {
+                try await service.save(content: "bad", path: link, apply: { _ in throw ConfigurationFailure("rejected") })
+                check(false, "a rejected apply through a link throws")
+            } catch { check(try isLink(link) && text(target) == "new", "a rejected apply restores the linked file") }
+
+            let chained = config.appendingPathComponent("chained.ini").path
+            try fm.createSymbolicLink(atPath: chained, withDestinationPath: link)
+            try await service.save(content: "chain", path: chained)
+            check(try isLink(chained) && isLink(link) && text(target) == "chain", "a chain of links stays intact")
+
+            let linkedFolder = root.appendingPathComponent("linked/folder").path
+            try fm.createSymbolicLink(atPath: linkedFolder, withDestinationPath: config.path)
+            try await service.save(content: "folder", path: linkedFolder + "/php.ini")
+            check(try isLink(linkedFolder) && isLink(link) && text(target) == "folder", "a link inside a linked folder resolves from its real folder")
+
+            let created = dotfiles.appendingPathComponent("created.ini"), dangling = config.appendingPathComponent("created.ini").path
+            try fm.createSymbolicLink(atPath: dangling, withDestinationPath: created.path)
+            do {
+                try await service.save(content: "x", path: dangling, apply: { _ in throw ConfigurationFailure("rejected") })
+                check(false, "a rejected first save through a link throws")
+            } catch { check(isLink(dangling) && !fm.fileExists(atPath: created.path), "undoing a first save keeps the link") }
+            try await service.save(content: "first", path: dangling)
+            check(try isLink(dangling) && text(created) == "first", "a link to a file that does not exist yet creates it")
+
+            let lost = config.appendingPathComponent("security.conf").path
+            try fm.createSymbolicLink(atPath: lost, withDestinationPath: root.appendingPathComponent("unmounted/security.conf").path)
+            do { try ConfigRenderer(configDirectory: config.path, frankenphpLogPath: "").writeSupportFiles(); check(false, "a link into a missing folder is reported") }
+            catch { check(isLink(lost) && error.localizedDescription.contains("does not exist"), "a link into a missing folder is left alone") }
+
+            try fm.removeItem(atPath: lost)
+            let caddyfile = dotfiles.appendingPathComponent("Caddyfile"), renderer = ConfigRenderer(configDirectory: config.path, frankenphpLogPath: "")
+            try "mine".write(to: caddyfile, atomically: true, encoding: .utf8)
+            try fm.createSymbolicLink(atPath: renderer.caddyfilePath, withDestinationPath: caddyfile.path)
+            var settings = AppSettings(caddyConfigDirectory: config.path)
+            settings.runtimePaths.frankenphpBinary = "/test/frankenphp"
+            _ = try await service.applyCaddy(settings: settings, sites: [], projects: [], running: false)
+            _ = try await service.applyCaddy(settings: settings, sites: [Site(name: "A", domain: "a.test", rootPath: "/work/a", status: .running)], projects: [], running: false)
+            check(try isLink(renderer.caddyfilePath) && text(caddyfile).contains("a.test"), "a linked Caddyfile stays linked")
+            check(try String(contentsOfFile: ConfigurationService.firstBackupPath(for: renderer.caddyfilePath), encoding: .utf8) == "mine",
+                  "the user's own Caddyfile survives a second change")
+        } catch { check(false, "linked file fixtures: \(error)") }
+
         // Staged validation redirects only the exact live support paths.
         do {
             let config = root.appendingPathComponent("etc").path

@@ -13,6 +13,8 @@ public struct LogTailState: Equatable, Sendable {
     /// A trailing newline that has been read but not yet shown, so the view does not end
     /// with an empty line.
     fileprivate var heldNewline: Bool
+    /// Routine lines left out so far, when the caller hides them.
+    public fileprivate(set) var hiddenLines = 0
 }
 
 public enum LogTailResult: Equatable, Sendable {
@@ -31,6 +33,8 @@ public enum LogTailResult: Equatable, Sendable {
 public enum LogTailReader {
     public static let defaultMaxBytes = 128_000
     public static let defaultMaxLines = 2_000
+    /// How far back to look for lines worth showing when routine ones are hidden.
+    public static let defaultMaxScan = 16_000_000
     private static let signatureLength = 64
 
     // MARK: - Incremental reading
@@ -38,11 +42,17 @@ public enum LogTailReader {
     /// Reads only what was written since `state`. A nil state, a different file (rotation),
     /// a shorter file (truncation) or more than `maxBytes` of new data start over with the
     /// newest window of the file.
+    ///
+    /// With `hidingRoutine`, lines `LogLine` calls routine are left out and counted in the
+    /// returned state, up to `maxScan` bytes are searched for the others, and a line is shown
+    /// only once it is complete. Terminal codes are always removed.
     public static func poll(
         path: String,
         state: LogTailState?,
         maxBytes: Int = defaultMaxBytes,
-        maxLines: Int = defaultMaxLines
+        maxLines: Int = defaultMaxLines,
+        hidingRoutine: Bool = false,
+        maxScan: Int = defaultMaxScan
     ) -> (result: LogTailResult, state: LogTailState?) {
         guard !path.isEmpty else { return (.missing, nil) }
         guard maxBytes > 0, maxLines > 0 else { return (.replaced(""), nil) }
@@ -68,10 +78,14 @@ public enum LogTailReader {
 
         do {
             if let state, state.inode == inode, state.device == device, size >= state.offset,
-               size - state.offset <= UInt64(maxBytes) {
-                if let appended = try readAppended(handle: handle, state: state, size: size) {
+               size - state.offset <= UInt64(hidingRoutine ? maxScan : maxBytes) {
+                if let appended = try readAppended(handle: handle, state: state, size: size, hidingRoutine: hidingRoutine) {
                     return appended
                 }
+            }
+            if hidingRoutine {
+                return try readNotableWindow(handle: handle, size: size, device: device, inode: inode,
+                                             maxBytes: maxBytes, maxLines: maxLines, maxScan: maxScan)
             }
             return try readWindow(handle: handle, size: size, device: device, inode: inode, maxBytes: maxBytes, maxLines: maxLines)
         } catch {
@@ -84,7 +98,8 @@ public enum LogTailReader {
     private static func readAppended(
         handle: FileHandle,
         state: LogTailState,
-        size: UInt64
+        size: UInt64,
+        hidingRoutine: Bool
     ) throws -> (result: LogTailResult, state: LogTailState?)? {
         let signatureCount = UInt64(state.signature.count)
         guard state.offset >= signatureCount else { return nil }
@@ -94,22 +109,78 @@ public enum LogTailReader {
               data.prefix(state.signature.count) == state.signature else { return nil }
 
         let fresh = data.dropFirst(state.signature.count)
-        let consumed = completeUTF8Length(fresh)
+        let consumed = hidingRoutine ? completeLinesLength(fresh) : completeLength(fresh)
         guard consumed > 0 else { return (.unchanged, state) }
 
-        let chunk = fresh.prefix(consumed)
-        var text = (state.heldNewline ? "\n" : "") + String(decoding: chunk, as: UTF8.self)
-        let holdsNewline = removeTrailingNewline(&text)
+        var next = state
+        next.offset += UInt64(consumed)
+        next.signature = signature(endingWith: data.prefix(state.signature.count + consumed))
 
-        let newOffset = state.offset + UInt64(consumed)
-        let next = LogTailState(
-            offset: newOffset,
-            device: state.device,
-            inode: state.inode,
-            signature: signature(endingWith: data.prefix(state.signature.count + consumed)),
-            heldNewline: holdsNewline
-        )
+        let chunk = fresh.prefix(consumed)
+        if hidingRoutine {
+            let notable = notableLines(in: chunk, maxBytes: .max, maxLines: .max)
+            next.hiddenLines += notable.hidden
+            guard !notable.text.isEmpty else { return (.unchanged, next) }
+            next.heldNewline = true
+            return (.appended((state.heldNewline ? "\n" : "") + notable.text), next)
+        }
+
+        var text = (state.heldNewline ? "\n" : "") + LogLine.plainText(String(decoding: chunk, as: UTF8.self))
+        next.heldNewline = removeTrailingNewline(&text)
         return (text.isEmpty ? .unchanged : .appended(text), next)
+    }
+
+    /// The newest lines that are not routine.
+    private static func readNotableWindow(
+        handle: FileHandle,
+        size: UInt64,
+        device: Int32,
+        inode: UInt64,
+        maxBytes: Int,
+        maxLines: Int,
+        maxScan: Int
+    ) throws -> (result: LogTailResult, state: LogTailState?) {
+        let start = size > UInt64(maxScan) ? size - UInt64(maxScan) : 0
+        try handle.seek(toOffset: start)
+        let data = try handle.read(upToCount: Int(size - start)) ?? Data()
+        let chunk = data.prefix(completeLinesLength(data))
+        // Reading from the middle of the file starts mid-line; leave that fragment out.
+        let firstLine = start > 0 ? chunk.firstIndex(of: 0x0A).map { chunk.index(after: $0) } ?? chunk.endIndex : chunk.startIndex
+        let notable = notableLines(in: chunk[firstLine...], maxBytes: maxBytes, maxLines: maxLines)
+        let state = LogTailState(
+            offset: start + UInt64(chunk.count),
+            device: device,
+            inode: inode,
+            signature: signature(endingWith: chunk),
+            heldNewline: !notable.text.isEmpty,
+            hiddenLines: notable.hidden
+        )
+        return (.replaced(notable.text), state)
+    }
+
+    /// Reads complete lines from the end of `data` until a limit is reached, skipping routine ones.
+    private static func notableLines(in data: Data, maxBytes: Int, maxLines: Int) -> (text: String, hidden: Int) {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var kept: [String] = []
+            var keptBytes = 0
+            var hidden = 0
+            var end = bytes.count
+            if end > 0, bytes[end - 1] == 0x0A { end -= 1 }
+            while end >= 0, !bytes.isEmpty, kept.count < maxLines, keptBytes < maxBytes {
+                var start = end
+                while start > 0, bytes[start - 1] != 0x0A { start -= 1 }
+                let line = UnsafeBufferPointer(rebasing: bytes[start..<end])
+                if LogLine.isRoutine(line) {
+                    hidden += 1
+                } else {
+                    kept.append(LogLine.plainText(String(decoding: line, as: UTF8.self)))
+                    keptBytes += line.count + 1
+                }
+                end = start - 1
+            }
+            return (kept.reversed().joined(separator: "\n"), hidden)
+        }
     }
 
     private static func readWindow(
@@ -123,10 +194,10 @@ public enum LogTailReader {
         let start = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
         try handle.seek(toOffset: start)
         let data = try handle.read(upToCount: Int(size - start)) ?? Data()
-        let consumed = completeUTF8Length(data)
+        let consumed = completeLength(data)
         let chunk = data.prefix(consumed)
 
-        var text = String(decoding: chunk, as: UTF8.self)
+        var text = LogLine.plainText(String(decoding: chunk, as: UTF8.self))
         // Reading from the middle of the file starts mid-line; drop that fragment.
         if start > 0, let firstNewline = text.utf8.firstIndex(of: 0x0A) {
             text.removeSubrange(...firstNewline)
@@ -165,6 +236,17 @@ public enum LogTailReader {
         guard text.utf8.last == 0x0A else { return false }
         text.removeLast()
         return true
+    }
+
+    /// Length of `data` up to and including its last newline.
+    private static func completeLinesLength(_ data: Data) -> Int {
+        data.lastIndex(of: 0x0A).map { data.distance(from: data.startIndex, to: $0) + 1 } ?? 0
+    }
+
+    /// Length of `data` without a trailing character or terminal code that is still being written.
+    private static func completeLength(_ data: Data) -> Int {
+        let characters = completeUTF8Length(data)
+        return characters - LogLine.unfinishedSequenceLength(data.prefix(characters))
     }
 
     /// Length of `data` without a trailing, incomplete UTF-8 sequence, so a character split

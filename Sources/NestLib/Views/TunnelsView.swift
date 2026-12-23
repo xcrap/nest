@@ -23,9 +23,10 @@ public struct TunnelsView: View {
 
     public init() {}
 
+    private var renderer: TunnelConfigRenderer { TunnelConfigRenderer(settings: store.settings.cloudflareSettings) }
+
     private func origin(_ route: TunnelRoute) -> ResolvedTunnelRoute? {
-        TunnelConfigRenderer(settings: store.settings.cloudflareSettings)
-            .destination(for: route, sites: store.sites, projects: store.appProjects)
+        renderer.destination(for: route, sites: store.sites, projects: store.appProjects)
     }
 
     private func owner(_ route: TunnelRoute) -> String {
@@ -96,6 +97,7 @@ public struct TunnelsView: View {
                                     origin: origin(route),
                                     owner: owner(route),
                                     documentRoot: documentRoot(route),
+                                    turnedOffSite: renderer.turnedOffSite(for: route, sites: store.sites, projects: store.appProjects)?.name,
                                     health: processController.routeHealth[route.id],
                                     cloudflaredBusy: cloudflaredBusy,
                                     onSetActive: { setActive(route, $0) },
@@ -214,6 +216,7 @@ private struct TunnelRouteRow: View, Equatable {
     let origin: ResolvedTunnelRoute?
     let owner: String
     let documentRoot: String?
+    let turnedOffSite: String?
     let health: RouteHealth?
     let cloudflaredBusy: Bool
     let onSetActive: (Bool) -> Void
@@ -226,7 +229,7 @@ private struct TunnelRouteRow: View, Equatable {
 
     static func == (lhs: TunnelRouteRow, rhs: TunnelRouteRow) -> Bool {
         lhs.route == rhs.route && lhs.origin == rhs.origin && lhs.owner == rhs.owner
-            && lhs.documentRoot == rhs.documentRoot && lhs.health == rhs.health && lhs.cloudflaredBusy == rhs.cloudflaredBusy
+            && lhs.documentRoot == rhs.documentRoot && lhs.turnedOffSite == rhs.turnedOffSite && lhs.health == rhs.health && lhs.cloudflaredBusy == rhs.cloudflaredBusy
     }
 
     var body: some View {
@@ -239,7 +242,11 @@ private struct TunnelRouteRow: View, Equatable {
                         .font(.system(size: 13)).monospacedDigit().lineLimit(1).truncationMode(.middle)
                     Text("Host \(origin?.httpHostHeader ?? route.localDomain)")
                         .font(.system(size: 12)).foregroundStyle(Color.workspaceSecondary).lineLimit(1).truncationMode(.middle)
-                    if let health {
+                    if let turnedOffSite {
+                        Text("\(turnedOffSite) is off • turn it on in Sites")
+                            .font(.system(size: 12)).foregroundStyle(Color.workspaceOrange).lineLimit(2)
+                            .help("FrankenPHP does not serve a site that is turned off, so visitors get a blank page.")
+                    } else if let health {
                         Text(health.label).font(.system(size: 12)).foregroundStyle(healthColor)
                             .lineLimit(2).help(health.label)
                     }
@@ -267,7 +274,7 @@ private struct TunnelRouteRow: View, Equatable {
         switch health {
         case .reachable: return .workspaceGreen
         case .checking, .none: return .workspaceSecondary
-        default: return .orange
+        default: return .workspaceOrange
         }
     }
 

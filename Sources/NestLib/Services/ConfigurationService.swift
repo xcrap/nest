@@ -68,6 +68,24 @@ public actor ConfigurationService {
             .appendingPathComponent(parent.lastPathComponent + "-" + file.lastPathComponent + ".previous").path
     }
 
+    /// The oldest version Nest has seen. Written once and never replaced, so the user's own file
+    /// survives any number of later changes.
+    public nonisolated static func firstBackupPath(for path: String) -> String {
+        (backupPath(for: path) as NSString).deletingPathExtension + ".first"
+    }
+
+    private nonisolated static func backUp(_ content: Data, path: String) throws {
+        let previous = URL(fileURLWithPath: backupPath(for: path))
+        let first = URL(fileURLWithPath: firstBackupPath(for: path))
+        try FileManager.default.createDirectory(at: previous.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: first.path) {
+            // Versions of Nest without a first backup may have left an older copy than the current file.
+            let oldest = (try? Data(contentsOf: previous)) ?? content
+            try oldest.write(to: first, options: .atomic)
+        }
+        try content.write(to: previous, options: .atomic)
+    }
+
     /// The editor's last observed bytes, checked again after staged validation.
     public enum Baseline: Equatable, Sendable {
         case missing, existing(Data)
@@ -95,12 +113,8 @@ public actor ConfigurationService {
         // version for "Restore Previous Version". The apply still runs (e.g. a re-apply).
         let changed = old != new
         if changed {
-            if let old {
-                let backup = URL(fileURLWithPath: Self.backupPath(for: path))
-                try FileManager.default.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try old.write(to: backup, options: .atomic)
-            }
-            try new.write(to: url, options: .atomic)
+            if let old { try Self.backUp(old, path: path) }
+            try LinkedFile.write(new, to: path)
         }
         do {
             try await apply?(content)
@@ -110,8 +124,8 @@ public actor ConfigurationService {
                 guard try Data(contentsOf: url) == new else {
                     throw ConfigurationFailure("A newer external edit was left in place.")
                 }
-                if let old { try old.write(to: url, options: .atomic) }
-                else { try FileManager.default.removeItem(at: url) }
+                if let old { try LinkedFile.write(old, to: path) }
+                else { try LinkedFile.remove(path) }
             } catch let restoreError {
                 throw ConfigurationFailure("Apply failed: \(error.localizedDescription). Restore also failed: \(restoreError.localizedDescription). Backup: \(Self.backupPath(for: path))")
             }

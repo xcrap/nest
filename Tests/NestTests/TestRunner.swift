@@ -33,6 +33,7 @@ struct TestRunner {
         run("SiteStorePersistence", SiteStorePersistenceTests.runAll)
         run("Route Explanation", RouteExplanationTests.runAll)
         run("LogTailReader", LogTailReaderTests.runAll)
+        run("LogLine", LogLineTests.runAll)
         run("TunnelConfigRenderer", TunnelConfigRendererTests.runAll)
         run("MindImportService", MindImportServiceTests.runAll)
         run("MigrationService", MigrationServiceTests.runAll)

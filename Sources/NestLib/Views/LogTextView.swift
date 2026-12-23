@@ -7,10 +7,14 @@ import AppKit
 final class LogTailModel: ObservableObject {
     enum Status: Equatable {
         case idle, loading, missing, unreadable(String), empty, content
+        /// The log has output, but only routine messages, which are hidden.
+        case quiet
     }
 
     @Published private(set) var status: Status = .idle
+    @Published private(set) var hiddenLines = 0
     private(set) var path = ""
+    private var hidesRoutine = false
     private var tailState: LogTailState?
     private var generation = 0
     private var reading = false
@@ -18,9 +22,10 @@ final class LogTailModel: ObservableObject {
     private weak var textView: LogContainerView?
 
     /// Starts following `path`; the same path keeps the current position.
-    func follow(path newPath: String) {
-        guard newPath != path || status == .idle else { return }
+    func follow(path newPath: String, hidingRoutine: Bool = false) {
+        guard newPath != path || hidingRoutine != hidesRoutine || status == .idle else { return }
         path = newPath
+        hidesRoutine = hidingRoutine
         restart()
     }
 
@@ -34,10 +39,11 @@ final class LogTailModel: ObservableObject {
         reading = true
         let path = self.path
         let state = tailState
+        let hidesRoutine = self.hidesRoutine
         let generation = self.generation
         Task {
             let (result, next) = await Task.detached(priority: .userInitiated) {
-                LogTailReader.poll(path: path, state: state)
+                LogTailReader.poll(path: path, state: state, hidingRoutine: hidesRoutine)
             }.value
             self.reading = false
             if generation == self.generation { self.apply(result, next: next) }
@@ -60,11 +66,14 @@ final class LogTailModel: ObservableObject {
         generation += 1
         tailState = nil
         textView?.replace(with: "")
+        hiddenLines = 0
         status = path.isEmpty ? .idle : .loading
         refresh()
     }
 
     private func apply(_ result: LogTailResult, next: LogTailState?) {
+        let hidden = next?.hiddenLines ?? 0
+        if hiddenLines != hidden { hiddenLines = hidden }
         switch result {
         case .missing:
             textView?.replace(with: "")
@@ -77,7 +86,7 @@ final class LogTailModel: ObservableObject {
         case .replaced(let text):
             guard let textView else { tailState = nil; return }
             textView.replace(with: text)
-            status = text.isEmpty ? .empty : .content
+            status = !text.isEmpty ? .content : hidden > 0 ? .quiet : .empty
             tailState = next
         case .appended(let text):
             guard let textView else { tailState = nil; return }
@@ -86,7 +95,8 @@ final class LogTailModel: ObservableObject {
             tailState = next
         case .unchanged:
             tailState = next
-            if status == .loading { status = .empty }
+            if status == .loading || status == .empty, hidden > 0 { status = .quiet }
+            else if status == .loading { status = .empty }
         }
     }
 }
@@ -107,6 +117,8 @@ final class LogContainerView: NSView {
     private let scrollView = NSScrollView()
     /// TextKit 1, so the scroll anchor can be measured with the layout manager.
     private let textView = NSTextView(usingTextLayoutManager: false)
+    private static let errorColor = NSColor(Color.workspaceRed)
+    private static let warningColor = NSColor(Color.workspaceOrange)
     private let maxLines = LogTailReader.defaultMaxLines
     private let maxLength = LogTailReader.defaultMaxBytes
     private let textAttributes: [NSAttributedString.Key: Any] = [
@@ -136,6 +148,7 @@ final class LogContainerView: NSView {
         let followTail = storage.length == 0 || isScrolledToBottom
         let savedOrigin = scrollView.contentView.bounds.origin
         storage.setAttributedString(NSAttributedString(string: text, attributes: textAttributes))
+        colorLevels(in: storage, from: 0)
         textView.setSelectedRange(NSRange(location: 0, length: 0))
         if followTail {
             scrollToBottom(x: 0)
@@ -154,7 +167,10 @@ final class LogContainerView: NSView {
         let selection = textView.selectedRanges.map(\.rangeValue)
 
         storage.beginEditing()
+        // New text can finish the line shown last, so that line is coloured again.
+        let lastLine = storage.mutableString.lineRange(for: NSRange(location: storage.length, length: 0)).location
         storage.append(NSAttributedString(string: text, attributes: textAttributes))
+        colorLevels(in: storage, from: lastLine)
         let removed = LogTailReader.overflowPrefixLength(of: storage.mutableString, maxLines: maxLines, maxLength: maxLength)
         if removed > 0 { storage.deleteCharacters(in: NSRange(location: 0, length: removed)) }
         storage.endEditing()
@@ -168,6 +184,22 @@ final class LogContainerView: NSView {
         } else if let anchor {
             layoutAll()
             restore(anchor, removed: removed)
+        }
+    }
+
+    /// Colours the lines that state a warning or an error, so they stand out from the rest.
+    private func colorLevels(in storage: NSTextStorage, from start: Int) {
+        let string = storage.mutableString
+        var location = start
+        while location < string.length {
+            let line = string.lineRange(for: NSRange(location: location, length: 0))
+            let head = string.substring(with: NSRange(location: line.location, length: min(line.length, 120)))
+            switch LogLine.level(of: head) {
+            case .error: storage.addAttribute(.foregroundColor, value: Self.errorColor, range: line)
+            case .warning: storage.addAttribute(.foregroundColor, value: Self.warningColor, range: line)
+            case .info, nil: break
+            }
+            location = NSMaxRange(line)
         }
     }
 

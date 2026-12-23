@@ -92,7 +92,9 @@ public struct RouteExplanation: Sendable {
             }
         }
         if let site {
-            add("Site", "\(site.name) (\(site.status == .running ? "enabled" : "disabled"))")
+            let publicButOff = tunnel?.active == true && site.status != .running
+            add("Site", "\(site.name) (\(site.status == .running ? "enabled" : "disabled"))"
+                + (publicButOff ? "\nWhile it is off, its public address can show a blank page. Turn it on in Sites." : ""), warning: publicButOff)
             add("Document root", site.resolvedDocumentRoot)
         }
         if project == nil && site == nil {

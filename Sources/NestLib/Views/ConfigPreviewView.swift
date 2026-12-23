@@ -51,13 +51,27 @@ public struct ConfigPreviewView: View {
                 .disabled(documents.busy)
                 if dirty { Text("Unsaved changes").font(.callout).foregroundStyle(.orange) }
                 Spacer(minLength: 0)
-                if !selectedConfig.generated {
-                    WorkspaceMenu(title: "Recovery") {
+                WorkspaceMenu(title: "Recovery") {
+                    let previous = ConfigurationService.backupPath(for: path)
+                    let first = ConfigurationService.firstBackupPath(for: path)
+                    let backups = [first, previous].filter { FileManager.default.fileExists(atPath: $0) }
+                    if !selectedConfig.generated {
                         Button("Restore Previous Version") { documents.restoreBackup(path: path) }
-                            .disabled(!FileManager.default.fileExists(atPath: ConfigurationService.backupPath(for: path)))
+                            .disabled(!backups.contains(previous))
+                        Button("Restore First Backup") { documents.restoreBackup(path: path, first: true) }
+                            .disabled(!backups.contains(first))
+                    }
+                    Button("Show Backups in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting(backups.map { URL(fileURLWithPath: $0) })
+                    }
+                    .disabled(backups.isEmpty)
+                    if !selectedConfig.generated {
+                        Divider()
                         Button("Discard & Reload", role: .destructive) { confirmDiscard = true }
                     }
-                    .disabled(documents.busy)
+                }
+                .disabled(documents.busy)
+                if !selectedConfig.generated {
                     Button(selectedConfig == .php || selectedConfig == .database ? "Save" : "Save & Apply", action: save)
                         .buttonStyle(WorkspaceButtonStyle(primary: true))
                         .keyboardShortcut("s", modifiers: .command)

@@ -26,6 +26,8 @@ extension Color {
     static let workspaceSelection = adaptive(0xdceaff, 0x30405a)
     static let workspaceBlue = adaptive(0x176fe0, 0x2679e6)
     static let workspaceGreen = adaptive(0x11855d, 0x50d49a)
+    static let workspaceOrange = adaptive(0xa85200, 0xffb35c)
+    static let workspaceRed = adaptive(0xc42b1c, 0xff8a7d)
     static let workspaceLine = Color.primary.opacity(0.10)
 
     private static func adaptive(_ light: Int, _ dark: Int) -> Color {

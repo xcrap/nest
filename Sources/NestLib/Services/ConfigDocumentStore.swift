@@ -51,8 +51,10 @@ public final class ConfigDocumentStore: ObservableObject {
         clearStatus()
         load(path: path)
     }
-    public func restoreBackup(path: String) {
-        do { edit(path: path, content: try String(contentsOfFile: ConfigurationService.backupPath(for: path), encoding: .utf8)) }
+    /// Loads a backup into the editor; nothing is written until the user saves.
+    public func restoreBackup(path: String, first: Bool = false) {
+        let backup = first ? ConfigurationService.firstBackupPath(for: path) : ConfigurationService.backupPath(for: path)
+        do { edit(path: path, content: try String(contentsOfFile: backup, encoding: .utf8)) }
         catch { report(error: error.localizedDescription, for: path) }
     }
     public func save(path: String, operation: (String) async throws -> String) async {

@@ -190,7 +190,7 @@ public struct ConfigRenderer {
 
         try writeSupportFiles()
         let caddyfile = render(sites: sites, projects: projects)
-        try caddyfile.write(toFile: caddyfilePath, atomically: true, encoding: .utf8)
+        try LinkedFile.write(Data(caddyfile.utf8), to: caddyfilePath)
     }
 
     public func writeSupportFiles() throws {
@@ -200,12 +200,12 @@ public struct ConfigRenderer {
         try fm.createDirectory(atPath: configDirectory + "/overrides", withIntermediateDirectories: true)
 
         if !fm.fileExists(atPath: securityConfPath) {
-            try securityConf.write(toFile: securityConfPath, atomically: true, encoding: .utf8)
+            try LinkedFile.write(Data(securityConf.utf8), to: securityConfPath)
         }
 
         let snippetPath = (snippetsDirectory as NSString).appendingPathComponent("php-app")
         if !fm.fileExists(atPath: snippetPath) {
-            try phpAppSnippet.write(toFile: snippetPath, atomically: true, encoding: .utf8)
+            try LinkedFile.write(Data(phpAppSnippet.utf8), to: snippetPath)
         }
 
     }

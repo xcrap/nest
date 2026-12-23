@@ -212,6 +212,69 @@ enum LogTailReaderTests {
             assert(read.result == .replaced("l3\nl4"), "line cap keeps the newest lines")
         }
 
+        // Test: terminal codes never reach the text, even when split across reads.
+        do {
+            let path = (tempDir as NSString).appendingPathComponent("ansi.log")
+            try? "\u{1B}[32mready\u{1B}[0m\n".write(toFile: path, atomically: false, encoding: .utf8)
+            let first = LogTailReader.poll(path: path, state: nil)
+            assert(first.result == .replaced("ready"), "colour codes are removed from the window")
+            append("one \u{1B}[3", to: path)
+            let split = LogTailReader.poll(path: path, state: first.state)
+            assert(split.result == .appended("\none "), "an unfinished code is held back")
+            append("1mred\u{1B}[0m\n", to: path)
+            let joined = LogTailReader.poll(path: path, state: split.state)
+            assert(joined.result == .appended("red"), "a completed code is removed")
+            append("\u{1B}]8;;https://a.test", to: path)
+            let link = LogTailReader.poll(path: path, state: joined.state)
+            append("/x\u{1B}\\docs\u{1B}]8;;\u{1B}\\\n", to: path)
+            let linked = LogTailReader.poll(path: path, state: link.state)
+            assert(linked.result == .appended("\ndocs"), "a link split across reads keeps only its text")
+            assert(LogTailReader.read(path: path) == "ready\none red\ndocs", "one-shot reads match")
+        }
+
+        // Test: routine lines are hidden and counted, and everything else is found behind them.
+        do {
+            let path = (tempDir as NSString).appendingPathComponent("routine.log")
+            let routine = "2026/12/23 14:10:57.418\t\u{1B}[34mINFO\u{1B}[0m\ttls.renew\trenewing certificate\n"
+            let failure = "2026/12/22 18:51:36.167\t\u{1B}[31mERROR\u{1B}[0m\thttp.handlers.php\tPHP Fatal error\n#0 {main}\n"
+            let shown = "2026/12/22 18:51:36.167\tERROR\thttp.handlers.php\tPHP Fatal error\n#0 {main}"
+            try? (failure + String(repeating: routine, count: 5_000)).write(toFile: path, atomically: false, encoding: .utf8)
+            assert(!LogTailReader.read(path: path).contains("ERROR"), "the plain window ends long after the error")
+
+            let first = LogTailReader.poll(path: path, state: nil, hidingRoutine: true)
+            assert(first.result == .replaced(shown), "an old error is found behind routine lines")
+            assert(first.state?.hiddenLines == 5_000, "hidden lines are counted")
+
+            append(routine + routine, to: path)
+            let quiet = LogTailReader.poll(path: path, state: first.state, hidingRoutine: true)
+            assert(quiet.result == .unchanged && quiet.state?.hiddenLines == 5_002, "new routine lines only raise the count")
+
+            append(routine + "2026/12/23 15:00:00.000\tWARN\thttp\tslow", to: path)
+            let partial = LogTailReader.poll(path: path, state: quiet.state, hidingRoutine: true)
+            assert(partial.result == .unchanged && partial.state?.hiddenLines == 5_003, "a line still being written waits")
+            append(" reply\n", to: path)
+            let warning = LogTailReader.poll(path: path, state: partial.state, hidingRoutine: true)
+            assert(warning.result == .appended("\n2026/12/23 15:00:00.000\tWARN\thttp\tslow reply"), "the finished line is appended on its own line")
+
+            try? LogTailReader.truncate(path: path)
+            append(routine, to: path)
+            let cleared = LogTailReader.poll(path: path, state: warning.state, hidingRoutine: true)
+            assert(cleared.result == .replaced("") && cleared.state?.hiddenLines == 1, "clearing starts the count over")
+            append(failure, to: path)
+            let fresh = LogTailReader.poll(path: path, state: cleared.state, hidingRoutine: true)
+            assert(fresh.result == .appended(shown), "the first line shown has no blank line above it")
+        }
+
+        // Test: the search for lines worth showing respects its limits.
+        do {
+            let path = (tempDir as NSString).appendingPathComponent("limits.log")
+            try? "line one\nline two\nline three\nline four\n".write(toFile: path, atomically: false, encoding: .utf8)
+            assert(LogTailReader.poll(path: path, state: nil, maxLines: 2, hidingRoutine: true).result == .replaced("line three\nline four"),
+                   "line cap keeps the newest lines")
+            assert(LogTailReader.poll(path: path, state: nil, hidingRoutine: true, maxScan: 14).result == .replaced("line four"),
+                   "a line cut by the search limit is left out")
+        }
+
         // Test: the display window trims whole lines from the top.
         do {
             let text = "a\nb\nc\nd" as NSString

@@ -6,6 +6,7 @@ public struct LogsView: View {
     @State private var selectedLog: LogFile = .frankenphp
     @StateObject private var log = LogTailModel()
     @State private var autoRefresh = false
+    @AppStorage("hideRoutineLogMessages") private var hideRoutine = true
     @State private var confirmClear = false
     @State private var clearError: String?
 
@@ -28,8 +29,8 @@ public struct LogsView: View {
                 .padding(.bottom, layout.inset)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: currentLogPath) {
-            log.follow(path: currentLogPath)
+        .task(id: LogSource(path: currentLogPath, hidesRoutine: hidesRoutine)) {
+            log.follow(path: currentLogPath, hidingRoutine: hidesRoutine)
         }
         .task(id: autoRefresh) {
             guard autoRefresh else { return }
@@ -71,12 +72,32 @@ public struct LogsView: View {
             WorkspaceTabs(selection: $selectedLog)
                 .padding(.horizontal, layout.inset)
             if !currentLogPath.isEmpty {
-                WorkspaceFilePath(path: currentLogPath)
-                    .padding(.horizontal, layout.inset)
-                    .padding(.top, layout.short ? 12 : 20)
+                HStack(spacing: 12) {
+                    WorkspaceFilePath(path: currentLogPath)
+                    Spacer(minLength: 0)
+                    if selectedLog == .frankenphp { routineControl }
+                }
+                .padding(.horizontal, layout.inset)
+                .padding(.top, layout.short ? 12 : 20)
             }
         }
         .padding(.bottom, 14)
+    }
+
+    private var routineControl: some View {
+        HStack(spacing: 8) {
+            Text(!hideRoutine ? "Showing every message"
+                 : log.hiddenLines == 1 ? "1 routine message hidden" : "\(log.hiddenLines.formatted()) routine messages hidden")
+                .monospacedDigit()
+                .foregroundStyle(Color.workspaceSecondary)
+            Button(hideRoutine ? "Show" : "Hide Routine") { hideRoutine.toggle() }
+                .buttonStyle(.link)
+                .accessibilityLabel(hideRoutine ? "Show routine messages" : "Hide routine messages")
+        }
+        .font(.system(size: 12))
+        .lineLimit(1)
+        .fixedSize()
+        .help("Routine messages are successful certificate renewals and Nest’s own status checks. Warnings and errors are never hidden.")
     }
 
     private var logContent: some View {
@@ -99,6 +120,14 @@ public struct LogsView: View {
     }
 
     // MARK: - Logic
+
+    private struct LogSource: Equatable {
+        let path: String
+        let hidesRoutine: Bool
+    }
+
+    /// Only FrankenPHP writes routine messages that `LogLine` recognises.
+    private var hidesRoutine: Bool { selectedLog == .frankenphp && hideRoutine }
 
     private var currentLogPath: String {
         switch selectedLog {
@@ -146,6 +175,8 @@ struct LogStatusPlaceholder: View {
             LogPlaceholder(icon: "exclamationmark.triangle", title: "Can’t read the log file", detail: message, warning: true)
         case .empty:
             LogPlaceholder(icon: "doc.text", title: emptyTitle, detail: nil)
+        case .quiet:
+            LogPlaceholder(icon: "checkmark.circle", title: "No recent warnings or errors", detail: "Only routine messages were written, and they are hidden.")
         }
     }
 }

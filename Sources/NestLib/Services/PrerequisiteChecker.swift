@@ -363,48 +363,45 @@ public struct PrerequisiteChecker {
         )
     }
 
-    /// Check that the Caddy local CA certificate exists and is trusted by macOS.
+    /// Check that the certificate authority FrankenPHP signs sites with exists and is trusted by macOS.
     public static func checkLocalCA() -> CheckResult {
-        let home = NSHomeDirectory()
-        let caCertPath = "\(home)/Library/Application Support/Caddy/pki/authorities/local/root.crt"
-        let trustCommand = "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"\(caCertPath)\""
+        checkLocalCA(LocalCertificateAuthority.current(), isTrusted: isCertificateTrusted)
+    }
 
-        guard FileManager.default.fileExists(atPath: caCertPath) else {
-            return CheckResult(
-                id: .localCA,
-                category: .tls,
-                name: "Local CA Certificate",
-                passed: false,
-                detail: "Caddy local CA certificate not found. Start FrankenPHP once to generate it.",
-                fixHint: "brew services start frankenphp\nThen trust the CA:\n  \(trustCommand)",
-                fixCommands: [
-                    "brew services start frankenphp",
-                    trustCommand
-                ]
-            )
+    public static func checkLocalCA(_ authority: LocalCertificateAuthority, isTrusted: (String) -> Bool) -> CheckResult {
+        func result(passed: Bool, detail: String, fixHint: String = "", fixCommands: [String] = []) -> CheckResult {
+            CheckResult(id: .localCA, category: .tls, name: "Local CA Certificate", passed: passed,
+                        detail: detail, fixHint: fixHint, fixCommands: fixCommands)
         }
-
-        let verification = SystemProcess.capture("/usr/bin/security", arguments: ["verify-cert", "-c", caCertPath], timeout: 10)
-        guard verification.status == 0 else {
-            return CheckResult(
-                id: .localCA,
-                category: .tls,
-                name: "Local CA Certificate",
-                passed: false,
-                detail: "Caddy local CA certificate exists but macOS does not trust it, so browsers will reject HTTPS for .test sites.",
-                fixHint: trustCommand,
-                fixCommands: [trustCommand]
-            )
+        func trustCommand(_ path: String) -> String {
+            "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"\(path)\""
         }
+        let trusted = "macOS trusts the certificate FrankenPHP uses for .test sites."
+        let untrusted = "macOS does not trust the certificate FrankenPHP uses, so browsers will reject HTTPS for .test sites."
 
-        return CheckResult(
-            id: .localCA,
-            category: .tls,
-            name: "Local CA Certificate",
-            passed: true,
-            detail: "Caddy local CA certificate is trusted by macOS.",
-            fixHint: ""
-        )
+        switch authority.source {
+        case .missing(let path):
+            return result(
+                passed: false,
+                detail: "FrankenPHP has not created its local certificate yet. Start it once to generate it.",
+                fixHint: "brew services start frankenphp\nThen trust the certificate:\n  \(trustCommand(path))",
+                fixCommands: ["brew services start frankenphp", trustCommand(path)]
+            )
+        case .file(let path):
+            if isTrusted(path) { return result(passed: true, detail: trusted) }
+            return result(passed: false, detail: untrusted, fixHint: trustCommand(path), fixCommands: [trustCommand(path)])
+        case .running(let pem):
+            // The certificate is only known through the running server, so check a copy of it and
+            // let FrankenPHP install its own.
+            let copy = FileManager.default.temporaryDirectory.appendingPathComponent("nest-ca-\(UUID().uuidString).crt")
+            defer { try? FileManager.default.removeItem(at: copy) }
+            if (try? Data(pem.utf8).write(to: copy)) != nil, isTrusted(copy.path) { return result(passed: true, detail: trusted) }
+            return result(passed: false, detail: untrusted, fixHint: "frankenphp trust", fixCommands: ["frankenphp trust"])
+        }
+    }
+
+    private static func isCertificateTrusted(_ path: String) -> Bool {
+        SystemProcess.capture("/usr/bin/security", arguments: ["verify-cert", "-c", path], timeout: 10).status == 0
     }
 
     /// Check if PF anchor for port redirect exists.

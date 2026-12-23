@@ -33,6 +33,63 @@ enum PrerequisiteCheckerTests {
             assert(result.action == .none, "should default to no action")
         }
 
+        // Test: the certificate check looks at the authority FrankenPHP really uses.
+        do {
+            func pem(_ body: String, newline: String = "\n") -> String {
+                ["-----BEGIN CERTIFICATE-----", body, "-----END CERTIFICATE-----", ""].joined(separator: newline)
+            }
+            let service = "/brew/caddy/root.crt", personal = "/home/Caddy/root.crt"
+            func locate(_ running: String?, _ files: [String: String]) -> LocalCertificateAuthority.Source {
+                LocalCertificateAuthority.locate(runningPEM: running, servicePath: service, otherPaths: [personal]) { files[$0] }.source
+            }
+            let both = [service: pem("SERVICE"), personal: pem("PERSONAL")]
+            assert(locate(pem("SERVICE"), both) == .file(service), "the running certificate picks the service file")
+            assert(locate(pem("PERSONAL", newline: "\r\n"), both) == .file(personal), "a FrankenPHP started by hand picks its own file")
+            assert(locate(pem("OTHER"), both) == .running(pem: pem("OTHER")), "an unknown location uses the running certificate")
+            assert(locate(nil, both) == .file(service), "while stopped, the service file is used")
+            assert(locate(nil, [personal: pem("PERSONAL")]) == .missing(service), "another Caddy's certificate does not count")
+            assert(locate("not a certificate", both) == .file(service), "an unusable answer is ignored")
+
+            let response = Data(#"{"id":"local","root_certificate":"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"}"#.utf8)
+            assert(LocalCertificateAuthority.rootPEM(fromAdminResponse: response) == pem("AA=="), "reads the admin response")
+            assert(LocalCertificateAuthority.rootPEM(fromAdminResponse: Data("{}".utf8)) == nil, "ignores a response without a certificate")
+
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nest-ca-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            func plist(_ name: String, _ content: [String: Any]) -> String {
+                let path = directory.appendingPathComponent(name).path
+                try? PropertyListSerialization.data(fromPropertyList: content, format: .xml, options: 0).write(to: URL(fileURLWithPath: path))
+                return path
+            }
+            let brew = plist("brew.plist", ["EnvironmentVariables": ["XDG_DATA_HOME": "/custom/lib"]])
+            let bare = plist("bare.plist", ["Label": "frankenphp"])
+            let missing = directory.appendingPathComponent("missing.plist").path
+            assert(LocalCertificateAuthority.serviceRootPath(plists: [missing, brew, bare]) == "/custom/lib/caddy/pki/authorities/local/root.crt",
+                   "the service definition names the data folder")
+            assert(LocalCertificateAuthority.serviceRootPath(plists: [bare], home: "/home") == "/home/Library/Application Support/Caddy/pki/authorities/local/root.crt",
+                   "a service without a data folder uses Caddy's default")
+            assert(LocalCertificateAuthority.serviceRootPath(plists: []) == "/opt/homebrew/var/lib/caddy/pki/authorities/local/root.crt",
+                   "without a service definition, Homebrew's folder is expected")
+
+            func checkCA(_ source: LocalCertificateAuthority.Source, trusted: Bool) -> PrerequisiteChecker.CheckResult {
+                PrerequisiteChecker.checkLocalCA(LocalCertificateAuthority.locate(
+                    runningPEM: { if case .running(let pem) = source { return pem }; return nil }(),
+                    servicePath: service, otherPaths: []) { path in
+                        if case .file(let file) = source, file == path { return pem("SERVICE") }
+                        return nil
+                    }, isTrusted: { _ in trusted })
+            }
+            assert(checkCA(.file(service), trusted: true).passed, "a trusted certificate passes")
+            let untrusted = checkCA(.file(service), trusted: false)
+            assert(!untrusted.passed && untrusted.fixCommands.count == 1 && untrusted.fixCommands[0].contains("\"\(service)\""), "the fix trusts the service's file")
+            assert(checkCA(.running(pem: pem("OTHER")), trusted: true).passed, "a running certificate can pass")
+            assert(checkCA(.running(pem: pem("OTHER")), trusted: false).fixCommands == ["frankenphp trust"], "an unknown location is trusted by FrankenPHP itself")
+            let absent = checkCA(.missing(service), trusted: true)
+            assert(!absent.passed && absent.fixCommands.first == "brew services start frankenphp" && absent.fixCommands.last?.contains(service) == true,
+                   "a missing certificate asks to start FrankenPHP first")
+        }
+
         // Test: dnsmasq conf-dir extensions follow dnsmasq's include/exclude rules.
         do {
             assert(!PrerequisiteChecker.confDirIncludes("old.bak", extensions: [".bak"]), "plain extension excludes matching files")

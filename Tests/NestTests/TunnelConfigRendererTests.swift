@@ -120,6 +120,27 @@ enum TunnelConfigRendererTests {
             assert(false, "Auto Detect fixture failed: \(error)")
         }
 
+        // Test: an enabled route to a turned-off site is reported, whatever the reachability check says.
+        do {
+            func site(_ name: String, _ status: SiteStatus) -> Site { Site(name: name, domain: "shop.test", rootPath: "/work/\(name)", status: status) }
+            func route(active: Bool = true, mode: TunnelLinkMode = .automatic, kind: TunnelRouteKind = .php) -> TunnelRoute {
+                TunnelRoute(kind: kind, subdomain: "shop", publicDomain: "example.org", localDomain: "shop.test", originPort: 443,
+                            active: active, linkedSiteDomain: mode == .manual ? nil : "shop.test", linkMode: mode)
+            }
+            func off(_ route: TunnelRoute, _ sites: [Site], projects: [AppProject] = []) -> String? {
+                renderer.turnedOffSite(for: route, sites: sites, projects: projects)?.name
+            }
+            assert(off(route(), [site("Shop", .stopped)]) == "Shop", "a linked site that is off is named")
+            assert(off(route(mode: .manual), [site("Shop", .stopped)]) == "Shop", "a manual route to the same domain is covered")
+            assert(off(route(), [site("Shop", .running)]) == nil, "a site that is on is fine")
+            assert(off(route(), [site("Old", .stopped), site("Shop", .running)]) == nil, "another running site can serve the domain")
+            assert(off(route(active: false), [site("Shop", .stopped)]) == nil, "a disabled route has no visitors")
+            assert(off(route(kind: .app), [site("Shop", .stopped)]) == nil, "a project route does not depend on a site")
+            assert(off(route(), []) == nil, "an unknown domain is not called turned off")
+            let project = AppProject(name: "Shop app", hostname: "app.example.org", directory: "/work/app", port: 5173, localDomain: "shop.test")
+            assert(off(route(mode: .manual), [site("Shop", .stopped)], projects: [project]) == nil, "a project can serve the domain")
+        }
+
         // Test: validation rejects unresolved active routes.
         do {
             let routes = [

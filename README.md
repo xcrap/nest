@@ -10,7 +10,8 @@ Nest is a native macOS SwiftUI app for managing local PHP development sites with
 - Start/stop FrankenPHP and MariaDB via Homebrew services
 - Generate and reload FrankenPHP/Caddy config automatically
 - Inspect the generated Caddyfile and edit overrides, security.conf, php.ini and MariaDB configuration
-- View FrankenPHP and MariaDB logs
+- Keep the first and the previous version of every configuration file Nest changes, in a `.nest-backups` folder (`/opt/homebrew/.nest-backups` for the Caddyfile)
+- View FrankenPHP, cloudflared and MariaDB logs, without routine certificate messages
 - HTTPS with `.test` domains via Caddy's local CA
 - Optional HTTPS `.test` domain per project (e.g. `https://app.test`), reverse-proxied by Caddy to the project's dev server
 - Optional `nestctl` CLI for automation (`start`, `stop`, `reload`, `render`, `doctor`, `explain`, `preview-cloudflare`, `push-cloudflare`). The CLI uses the installed `Nest.app` data by default. Pass `--dev` to manage the development build.
@@ -61,7 +62,7 @@ Trust the local CA certificate (after starting FrankenPHP once):
 
 ```bash
 brew services start frankenphp
-sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/Library/Application\ Support/Caddy/pki/authorities/local/root.crt
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain /opt/homebrew/var/lib/caddy/pki/authorities/local/root.crt
 ```
 
 The app's **Environment** screen verifies all prerequisites with copy-pasteable fix commands.

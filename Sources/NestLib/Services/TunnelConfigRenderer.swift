@@ -53,6 +53,16 @@ public struct TunnelConfigRenderer {
         }
     }
 
+    /// The turned-off site behind an enabled route. FrankenPHP answers a domain it does not serve
+    /// with an empty HTTP 200, so a reachability check alone would report such a route as working.
+    public func turnedOffSite(for route: TunnelRoute, sites: [Site], projects: [AppProject]) -> Site? {
+        guard route.active, route.kind == .php,
+              let host = destination(for: route, sites: sites, projects: projects)?.httpHostHeader,
+              !projects.contains(where: { $0.localDomain == host }) else { return nil }
+        let matches = sites.filter { $0.domain == host }
+        return matches.contains { $0.status == .running } ? nil : matches.first
+    }
+
     public func validationIssues(
         routes: [TunnelRoute],
         sites: [Site],
