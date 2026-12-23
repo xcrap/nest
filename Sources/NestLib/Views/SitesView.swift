@@ -221,7 +221,7 @@ public struct SitesView: View {
                 Toggle("Enable \(site.name)", isOn: Binding(
                     get: { site.status == .running }, set: { setEnabled(site, $0) }
                 ))
-                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                .labelsHidden().toggleStyle(.workspaceSwitch).controlSize(.small)
                 .disabled(processController.caddyApplyState.isBusy || processController.isServiceBusy("FrankenPHP"))
                 .frame(width: layout.controlWidth, alignment: .trailing)
             }

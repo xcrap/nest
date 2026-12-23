@@ -261,7 +261,7 @@ private struct TunnelRouteRow: View, Equatable {
                 .frame(width: layout.actionsWidth, alignment: .trailing)
 
                 Toggle("Enable \(route.publicHostname)", isOn: Binding(get: { route.active }, set: onSetActive))
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .labelsHidden().toggleStyle(.workspaceSwitch).controlSize(.small)
                     .disabled(cloudflaredBusy)
                     .frame(width: layout.controlWidth, alignment: .trailing)
             }

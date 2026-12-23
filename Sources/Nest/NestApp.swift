@@ -431,6 +431,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .toggleStyle(.workspaceSwitch)
         .frame(width: 440, height: loginStatus == .requiresApproval || loginError != nil ? 280 : 200)
         .onAppear { loginStatus = SMAppService.mainApp.status }
         // The user may approve (or remove) the login item in System Settings meanwhile.

@@ -57,7 +57,7 @@ public struct LogsView: View {
         VStack(alignment: .leading, spacing: 0) {
             WorkspaceHeading(title: "Logs") {
                 Toggle("Auto refresh", isOn: $autoRefresh)
-                    .toggleStyle(.switch)
+                    .toggleStyle(.workspaceSwitch)
                     .controlSize(.small)
                     .help("Refresh every two seconds")
                 WorkspaceIconButton(title: "Refresh log", icon: "arrow.clockwise") {

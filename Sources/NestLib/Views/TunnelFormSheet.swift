@@ -78,7 +78,7 @@ public struct TunnelFormSheet: View {
                     .labelsHidden()
                 }
                 Toggle("Active", isOn: $active)
-                    .toggleStyle(.switch)
+                    .toggleStyle(.workspaceSwitch)
                     .fixedSize()
                     .padding(.bottom, 4)
             }

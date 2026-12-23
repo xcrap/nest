@@ -57,6 +57,56 @@ struct WorkspaceButtonStyle: ButtonStyle {
     }
 }
 
+/// macOS greys out its own switches in windows that are not in front, which makes an enabled
+/// site look disabled. This one keeps its colour, and only dims when it really is disabled.
+public struct WorkspaceSwitchStyle: ToggleStyle {
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        LabeledContent {
+            Button {
+                configuration.isOn.toggle()
+            } label: {
+                WorkspaceSwitch(isOn: configuration.isOn)
+            }
+            .buttonStyle(.plain)
+        } label: {
+            configuration.label
+        }
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
+    }
+}
+
+public extension ToggleStyle where Self == WorkspaceSwitchStyle {
+    static var workspaceSwitch: WorkspaceSwitchStyle { WorkspaceSwitchStyle() }
+}
+
+private struct WorkspaceSwitch: View {
+    let isOn: Bool
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.controlSize) private var controlSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let small = controlSize == .small || controlSize == .mini
+        Capsule()
+            .fill(isOn ? Color.workspaceBlue : Color.primary.opacity(0.16))
+            .overlay { Capsule().strokeBorder(Color.workspaceLine) }
+            .overlay(alignment: isOn ? .trailing : .leading) {
+                Circle().fill(.white)
+                    .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
+                    .padding(2)
+            }
+            .frame(width: small ? 32 : 38, height: small ? 18 : 22)
+            .contentShape(.capsule)
+            .contentShape(.focusEffect, .capsule)
+            .opacity(enabled ? 1 : 0.48)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isOn)
+    }
+}
+
 struct WorkspaceIconButton: View {
     let title: String
     let icon: String
