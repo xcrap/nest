@@ -3,13 +3,13 @@
   <channel>
     <title>Nest</title>
     <item>
-      <title>Version 0.16.3</title>
-      <sparkle:version>0.16.3</sparkle:version>
-      <sparkle:shortVersionString>0.16.3</sparkle:shortVersionString>
+      <title>Version 0.16.4</title>
+      <sparkle:version>0.16.4</sparkle:version>
+      <sparkle:shortVersionString>0.16.4</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <sparkle:releaseNotesLink>https://github.com/xcrap/nest/releases/tag/v0.16.3</sparkle:releaseNotesLink>
-      <pubDate>Sat, 19 Dec 2026 22:59:28 +0000</pubDate>
-      <enclosure url="https://github.com/xcrap/nest/releases/download/v0.16.3/Nest-0.16.3.zip" sparkle:edSignature="1x3RCvOF+2bLmQlbehbZhMZ/a7iQSu0YFQaPhVp56wWJDV0eqADnQZxK+ewmVBu10PXYRHKhznqEFPjfQm8EBg==" length="3888643" type="application/octet-stream" />
+      <sparkle:releaseNotesLink>https://github.com/xcrap/nest/releases/tag/v0.16.4</sparkle:releaseNotesLink>
+      <pubDate>Thu, 24 Dec 2026 06:32:10 +0000</pubDate>
+      <enclosure url="https://github.com/xcrap/nest/releases/download/v0.16.4/Nest-0.16.4.zip" sparkle:edSignature="42YSSbTbbjA+iDzNevY83gHdc0LIu7aMiXYeslz7+9u+iG74ffyp7mLYfJyPRCY3OzlsjkEE3TP9xPN0R12bAw==" length="3935771" type="application/octet-stream" />
     </item>
   </channel>
 </rss>
