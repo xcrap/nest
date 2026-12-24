@@ -2,14 +2,15 @@ import Foundation
 import Combine
 
 /// One status refresh: which services run and each project's state, keyed by project ID.
+/// nil, or a project left out, means that the Mac gave no answer: the last known state stays.
 public struct ServiceStatusSnapshot: Sendable {
-    public var frankenphp: Bool
-    public var mariadb: Bool
-    public var cloudflared: Bool
+    public var frankenphp: Bool?
+    public var mariadb: Bool?
+    public var cloudflared: Bool?
     public var projects: [String: ProjectRuntimeState]
     public var installedJobs: Set<String> = []
 
-    public init(frankenphp: Bool, mariadb: Bool, cloudflared: Bool, projects: [String: ProjectRuntimeState] = [:]) {
+    public init(frankenphp: Bool?, mariadb: Bool?, cloudflared: Bool?, projects: [String: ProjectRuntimeState] = [:]) {
         self.frankenphp = frankenphp
         self.mariadb = mariadb
         self.cloudflared = cloudflared
@@ -30,8 +31,15 @@ public final class ProcessController: ObservableObject {
     public struct SystemHooks {
         public var applyCaddy: (AppSettings, [Site], [AppProject], _ running: Bool) async throws -> String
         public var brew: (BrewServiceAction, _ service: String) async throws -> Void
-        public var isCaddyRunning: () async -> Bool
-        public var isMariaDBRunning: () async -> Bool
+        /// nil when the check gave no answer in time.
+        public var isCaddyRunning: () async -> Bool?
+        public var isMariaDBRunning: () async -> Bool?
+        public var isRedirectWorking: () async -> Bool
+        /// Between two checks of a redirect that seems lost, so one slow answer isn't a failure.
+        public var redirectRecheckDelay: Duration
+        /// Between looks at a service that is starting, and before trusting that it stays up.
+        public var startPollDelay: Duration
+        public var startSettleDelay: Duration
         public var stopConnector: () async -> (result: CommandResult, running: Bool)
         public var captureStatus: (AppSettings, [AppProject]) async -> ServiceStatusSnapshot
         public var removeLegacyAgents: () async -> Void
@@ -40,11 +48,17 @@ public final class ProcessController: ObservableObject {
         public var projectLifecycle: @Sendable () -> ProjectLifecycleService
         /// Waits before re-checking a just-published route that is still settling.
         public var routeRetryDelays: [Duration]
+        /// Left nil, tunnel state is kept on disk, or only in memory beside a tunnel test double.
+        public var tunnelState: (load: () -> TunnelState, save: (TunnelState) -> Void)?
 
         public init() {
             applyCaddy = { try await ConfigurationService.shared.applyCaddy(settings: $0, sites: $1, projects: $2, running: $3) }
             brew = { try await ProcessController.brew($0, service: $1) }
-            isCaddyRunning = { await BlockingWork.run { LocalRedirectProbe.isCaddyAdminReachable() } }
+            isCaddyRunning = { await BlockingWork.run { LocalRedirectProbe.caddyAdminState() } }
+            isRedirectWorking = { await BlockingWork.run { LocalRedirectProbe.isRedirectReachingCaddy() } }
+            redirectRecheckDelay = .seconds(5)
+            startPollDelay = .milliseconds(250)
+            startSettleDelay = .milliseconds(1500)
             isMariaDBRunning = { await BlockingWork.run { ProcessController.processExists("mariadbd") } }
             stopConnector = {
                 await BlockingWork.run {
@@ -77,6 +91,12 @@ public final class ProcessController: ObservableObject {
     @Published public var caddyApplyState: ApplyState = .unverified
     @Published public var tunnelApplyState: ApplyState = .unverified
     @Published public private(set) var routeHealth: [String: RouteHealth] = [:]
+    /// Domains of turned-off sites that Caddy was seen not to serve.
+    @Published public private(set) var unservedDomains: Set<String> = []
+    /// The routes last published differ from the saved ones, including after a relaunch.
+    @Published public private(set) var hasUnpublishedRoutes = false
+    /// Services have been looked at once, so "not running" is an observation and not a default.
+    @Published public private(set) var hasServiceStatus = false
     @Published public private(set) var refreshingDNS = false
     @Published public private(set) var dnsRefreshError: String?
     private var refreshTask: Task<Void, Never>?
@@ -93,7 +113,17 @@ public final class ProcessController: ObservableObject {
     private let applyTunnel: TunnelApply?
     private let previewTunnel: TunnelPreview?
     @Published public private(set) var tunnelReview: TunnelReview?
+    /// The next local apply would replace a cloudflared config that Nest didn't write.
+    @Published public private(set) var tunnelConflict: TunnelConflict?
     private var lastChangedTunnelTarget: String?
+    private let loadTunnelState: () -> TunnelState
+    private let saveTunnelState: (TunnelState) -> Void
+
+    public struct TunnelConflict: Identifiable {
+        public let id = UUID()
+        public let existing: ExistingTunnelConfiguration
+        fileprivate let request: TunnelRequest
+    }
 
     public struct TunnelReview: Identifiable {
         public let id = UUID()
@@ -109,6 +139,13 @@ public final class ProcessController: ObservableObject {
     /// Kept in `frankenphpError` while the 80/443 redirect is known to be broken.
     private var portRedirectError: String?
     private var runStateErrors: [String: RunStateError] = [:]
+    private var isVerifyingRedirect = false
+    private var lastAutomaticRepair: Date?
+    /// What FrankenPHP was started with when it took too long to answer; it may still come up.
+    private var lateCaddyStart: CaddyInput?
+    private var mariadbStarted: Date?
+    /// Projects whose last start reported a failure, which ends once they are seen running.
+    private var failedProjectStarts: Set<String> = []
 
     public typealias TunnelApply = (AppSettings, [TunnelRoute], [Site], [AppProject], Bool, Bool) async throws -> String
     public typealias TunnelPreview = (CloudflareSettings, [TunnelRoute], [Site], [AppProject]) async throws -> TunnelSyncPreview
@@ -122,6 +159,10 @@ public final class ProcessController: ObservableObject {
         var projects: [AppProject]
         var push: Bool
         var start: Bool
+        /// Start was pressed: run the connector from the local file before contacting Cloudflare.
+        var connectorFirst = false
+        /// The connector already runs this configuration; only publishing is left.
+        var connectorReady = false
     }
     /// Bumped whenever a start/stop begins or ends. A status snapshot taken before the
     /// latest change is stale and must not overwrite the operation's own result.
@@ -216,6 +257,41 @@ public final class ProcessController: ObservableObject {
                      projects: store.appProjects, push: push, start: start)
     }
 
+    /// Publishes the saved routes. Leaves the connector stopped when the user stopped it.
+    public func syncTunnels(store: SiteStore) {
+        applyTunnels(store: store, start: startsConnector(for: store.tunnelRoutes))
+    }
+
+    /// The user pressed Start. The connector runs from the local file, so it must not depend on
+    /// Cloudflare accepting the token; publishing follows and reports its own result.
+    public func startCloudflared(store: SiteStore) {
+        guard canConfigureTunnels(store) else { return }
+        startCloudflared(settings: store.settings, routes: store.tunnelRoutes, sites: store.sites, projects: store.appProjects)
+    }
+
+    public func startCloudflared(settings: AppSettings, routes: [TunnelRoute], sites: [Site], projects: [AppProject]) {
+        guard AppSettings.reviewDirectory == nil else { return }
+        updateTunnelState { $0.heldStopped = false }
+        applyTunnels(settings: settings, routes: routes, sites: sites, projects: projects, start: true, connectorFirst: true)
+    }
+
+    private func startsConnector(for routes: [TunnelRoute]) -> Bool {
+        routes.contains(where: \.active) && !loadTunnelState().heldStopped
+    }
+
+    /// Read again each time: nestctl shares the file while the app is open.
+    private func updateTunnelState(_ change: (inout TunnelState) -> Void) {
+        let current = loadTunnelState()
+        var state = current
+        change(&state)
+        if state != current { saveTunnelState(state) }
+    }
+
+    private func observePublishedRoutes(_ digest: String) {
+        let published = loadTunnelState().publishedDigest
+        assign(\.hasUnpublishedRoutes, published != nil && published != digest)
+    }
+
     /// A repair can leave the in-memory array identical to the readable subset. In that
     /// case there is no record change to trigger another apply. Clear only the storage error.
     func storageIssueChanged(previous: String?, current: String?, caddy: Bool) {
@@ -249,11 +325,13 @@ public final class ProcessController: ObservableObject {
         let firstObservation = desiredTunnelInput == nil && !automaticallyApply
         desiredTunnelInput = input
         tunnelReview = nil
+        tunnelConflict = nil
         resetRouteHealth()
+        observePublishedRoutes(TunnelState.digest(settings: settings.cloudflareSettings, routes: routes, sites: sites, projects: projects))
         if !isServiceBusy("Cloudflared") { tunnelApplyState = firstObservation ? .unverified : .pending }
         if automaticallyApply, AppSettings.reviewDirectory == nil {
             applyTunnels(settings: settings, routes: routes, sites: sites, projects: projects,
-                         push: settings.cloudflareSettings.hasAPIConfiguration, start: routes.contains(where: \.active))
+                         push: settings.cloudflareSettings.hasAPIConfiguration, start: startsConnector(for: routes))
         }
     }
 
@@ -274,6 +352,14 @@ public final class ProcessController: ObservableObject {
        refreshDNS: @escaping () async throws -> Void = { try await RouteHealthService.refreshMacDNS() },
        hooks: SystemHooks = SystemHooks()) {
         self.applyTunnel = applyTunnel
+        if let state = hooks.tunnelState {
+            (loadTunnelState, saveTunnelState) = (state.load, state.save)
+        } else if applyTunnel == nil, AppSettings.reviewDirectory == nil {
+            (loadTunnelState, saveTunnelState) = ({ TunnelState.load() }, { $0.save() })
+        } else {
+            var memory = TunnelState()
+            (loadTunnelState, saveTunnelState) = ({ memory }, { memory = $0 })
+        }
         if let previewTunnel {
             self.previewTunnel = previewTunnel
         } else if applyTunnel == nil {
@@ -353,7 +439,7 @@ public final class ProcessController: ObservableObject {
 
     /// An edit can arrive before the first status snapshot or between polls.
     func checkCaddyRunning() async -> Bool {
-        let running = await hooks.isCaddyRunning()
+        let running = await hooks.isCaddyRunning() ?? frankenphpRunning
         stateGeneration += 1
         observeCaddyRunning(running)
         return running
@@ -371,6 +457,7 @@ public final class ProcessController: ObservableObject {
     /// requests wait and the newest one is applied once that settles.
     private func runQueuedCaddy() {
         guard caddyTask == nil, !isServiceBusy("FrankenPHP"), let request = queuedCaddy else { return }
+        lateCaddyStart = nil
         if !request.force && isApplied(request.input) { queuedCaddy = nil; return }
         caddyTask = Task {
             while !isServiceBusy("FrankenPHP"), let request = queuedCaddy {
@@ -428,6 +515,7 @@ public final class ProcessController: ObservableObject {
         let initial = CaddyRequest(settings: settings, sites: sites, projects: projects)
         desiredCaddyInput = initial.input
         queuedCaddy = nil
+        lateCaddyStart = nil
         Task {
             // A site toggle may be applying right now: start after it instead of dropping the request.
             while let pending = caddyTask { await pending.value }
@@ -435,8 +523,10 @@ public final class ProcessController: ObservableObject {
             if let newer = queuedCaddy { request = newer; queuedCaddy = nil }
             caddyApplyState = .applying
             let running = await checkCaddyRunning()
+            let note: String
             do {
-                _ = try await hooks.applyCaddy(request.settings, request.sites, request.projects, running)
+                let message = try await hooks.applyCaddy(request.settings, request.sites, request.projects, running)
+                note = ConfigurationService.editedNote(in: message)
             } catch {
                 frankenphpError = error.localizedDescription
                 caddyApplyState = .failed(error.localizedDescription)
@@ -446,10 +536,13 @@ public final class ProcessController: ObservableObject {
             do {
                 if !running {
                     try await hooks.brew(.start, "frankenphp")
-                    guard await waitForCaddy() else { throw ConfigurationFailure("FrankenPHP did not become ready. Check its log.") }
+                    guard await waitForCaddy() else {
+                        lateCaddyStart = request.input
+                        throw ConfigurationFailure("FrankenPHP did not become ready. Check its log.")
+                    }
                 }
                 frankenphpRunning = true
-                recordCaddyApply(request.input, running: true, message: "Applied to Caddy")
+                recordCaddyApply(request.input, running: true, message: "Applied to Caddy" + note)
             } catch {
                 setRunStateError("FrankenPHP", error.localizedDescription, clearsWhenRunning: true)
                 caddyApplyState = .failed(error.localizedDescription)
@@ -466,6 +559,7 @@ public final class ProcessController: ObservableObject {
         guard !isServiceBusy(displayName) else { return }
         beginOperation(displayName)
         let isFrankenPHP = name == "frankenphp"
+        if isFrankenPHP { lateCaddyStart = nil } else { mariadbStarted = nil }
         Task {
             // Let an in-flight Caddy apply finish while Caddy can still accept its reload;
             // otherwise the reload fails and the previous Caddyfile is restored.
@@ -473,8 +567,8 @@ public final class ProcessController: ObservableObject {
             do {
                 try await hooks.brew(.stop, name)
                 let stillRunning: Bool
-                if isFrankenPHP { stillRunning = await hooks.isCaddyRunning() }
-                else { stillRunning = await hooks.isMariaDBRunning() }
+                if isFrankenPHP { stillRunning = await hooks.isCaddyRunning() ?? false }
+                else { stillRunning = await hooks.isMariaDBRunning() ?? false }
                 if isFrankenPHP {
                     frankenphpRunning = stillRunning
                     if stillRunning {
@@ -499,6 +593,8 @@ public final class ProcessController: ObservableObject {
         }
     }
 
+    private static let mariaDBStopped = "MariaDB stopped right after starting. Check its log."
+
     public func startMariaDB(serverBinary: String) {
         guard AppSettings.reviewDirectory == nil else { return }
         guard !isServiceBusy("MariaDB") else { return }
@@ -513,11 +609,15 @@ public final class ProcessController: ObservableObject {
                 guard FileManager.default.isExecutableFile(atPath: serverBinary) else { throw ConfigurationFailure("MariaDB binary is not executable at \(serverBinary).") }
                 try await hooks.brew(.start, "mariadb")
                 var ready = false
-                for _ in 0..<20 {
-                    if await hooks.isMariaDBRunning() { ready = true; break }
-                    try? await Task.sleep(for: .milliseconds(250))
+                for _ in 0..<Self.startPolls {
+                    if await hooks.isMariaDBRunning() == true { ready = true; break }
+                    try? await Task.sleep(for: hooks.startPollDelay)
                 }
                 guard ready else { throw ConfigurationFailure("MariaDB did not start. Check its log.") }
+                // It can start, find a problem with its data and exit again.
+                try? await Task.sleep(for: hooks.startSettleDelay)
+                guard await hooks.isMariaDBRunning() != false else { throw ConfigurationFailure(Self.mariaDBStopped) }
+                mariadbStarted = Date()
                 mariadbRunning = true
                 mariadbError = nil
             } catch { setRunStateError("MariaDB", error.localizedDescription, clearsWhenRunning: true) }
@@ -531,7 +631,7 @@ public final class ProcessController: ObservableObject {
     public func previewTunnels(store: SiteStore) {
         guard canConfigureTunnels(store), store.settings.cloudflareSettings.hasAPIConfiguration else { return }
         applyTunnels(settings: store.settings, routes: store.tunnelRoutes, sites: store.sites,
-                     projects: store.appProjects, push: true, start: store.tunnelRoutes.contains(where: \.active),
+                     projects: store.appProjects, push: true, start: startsConnector(for: store.tunnelRoutes),
                      previewOnly: true)
     }
 
@@ -546,8 +646,9 @@ public final class ProcessController: ObservableObject {
         tunnelReview = nil
         guard canConfigureTunnels(store) else { return nil }
         let job = review.request
-        guard job.routes == store.tunnelRoutes, job.settings == store.settings,
-              job.sites == store.sites, job.projects == store.appProjects else {
+        // Only a change that reaches cloudflared outdates what was reviewed.
+        guard TunnelInput(settings: job.settings, routes: job.routes, sites: job.sites, projects: job.projects)
+                == TunnelInput(settings: store.settings, routes: store.tunnelRoutes, sites: store.sites, projects: store.appProjects) else {
             tunnelApplyState = .failed("Local settings changed. Preview the latest routes again.")
             return nil
         }
@@ -564,6 +665,27 @@ public final class ProcessController: ObservableObject {
         runQueuedTunnels()
     }
 
+    public func cancelTunnelConflict(_ id: UUID) {
+        guard let conflict = tunnelConflict, conflict.id == id else { return }
+        tunnelConflict = nil
+        tunnelApplyState = .failed(conflict.existing.localizedDescription)
+    }
+
+    /// Replaces only the file the user was shown. If it changes first, Nest asks again.
+    public func replaceExistingTunnelConfiguration(_ id: UUID) {
+        guard let conflict = tunnelConflict, conflict.id == id else { return }
+        tunnelConflict = nil
+        let job = conflict.request
+        let input = TunnelInput(settings: job.settings, routes: job.routes, sites: job.sites, projects: job.projects)
+        Task {
+            await ConfigurationService.shared.approveReplacement(of: conflict.existing)
+            // An edit made meanwhile queued its own apply, which the approval now covers.
+            guard queuedTunnel == nil, desiredTunnelInput == input else { return }
+            queuedTunnel = job
+            runQueuedTunnels()
+        }
+    }
+
     public func importTunnelReview(_ id: UUID, store: SiteStore) {
         guard let review = currentReview(id, store: store) else { return }
         let imports = review.preview.importableRoutes
@@ -577,19 +699,22 @@ public final class ProcessController: ObservableObject {
     }
 
     public func applyTunnels(settings: AppSettings, routes: [TunnelRoute], sites: [Site], projects: [AppProject],
-                             push: Bool? = nil, start: Bool = false, previewOnly: Bool = false) {
+                             push: Bool? = nil, start: Bool = false, previewOnly: Bool = false, connectorFirst: Bool = false) {
         tunnelReview = nil
+        tunnelConflict = nil
         let input = TunnelInput(settings: settings, routes: routes, sites: sites, projects: projects)
         let preserve = previewOnly && desiredTunnelInput == input && !isServiceBusy("Cloudflared")
         desiredTunnelInput = input
         if !preserve { resetRouteHealth() }
+        observePublishedRoutes(TunnelState.digest(settings: settings.cloudflareSettings, routes: routes, sites: sites, projects: projects))
         var request = TunnelRequest(previousState: preserve ? tunnelApplyState : nil, previewOnly: previewOnly, settings: settings, routes: routes, sites: sites, projects: projects,
-                                    push: push ?? settings.cloudflareSettings.hasAPIConfiguration, start: start)
+                                    push: push ?? settings.cloudflareSettings.hasAPIConfiguration, start: start, connectorFirst: connectorFirst)
         // Coalesce with a request still waiting without losing what it asked for: a newer edit
         // must not cancel an earlier Start or Cloudflare push.
         if let waiting = queuedTunnel {
             request.push = request.push || waiting.push
             request.start = request.start || waiting.start
+            request.connectorFirst = request.connectorFirst || waiting.connectorFirst
         }
         queuedTunnel = request
         if start { cloudflaredStopQueued = false }
@@ -604,13 +729,19 @@ public final class ProcessController: ObservableObject {
         tunnelTask = Task {
             // Coalesce rapid saves, but finish each remote write before starting the next.
             // A slow older push must never overwrite the user's latest edit.
-            while let job = queuedTunnel {
+            while var job = queuedTunnel {
                 queuedTunnel = nil
                 tunnelApplyState = .applying
                 let input = TunnelInput(settings: job.settings, routes: job.routes, sites: job.sites, projects: job.projects)
-                let shouldRun = job.start || cloudflaredRunning
                 do {
                     let cf = job.settings.cloudflareSettings
+                    if job.connectorFirst, job.push {
+                        _ = try await publish(job, running: true, push: false, approval: nil)
+                        cloudflaredRunning = true
+                        cloudflaredError = nil
+                        job.connectorFirst = false
+                        job.connectorReady = true
+                    }
                     let target = [cf.accountId, cf.zoneId, cf.tunnelId].joined(separator: "/")
                     var approval = job.approval
                     if job.push, let previewTunnel, approval == nil {
@@ -629,26 +760,27 @@ public final class ProcessController: ObservableObject {
                         approval = preview
                     }
                     guard !job.previewOnly else { throw ConfigurationFailure("Preview is unavailable.") }
-                    let message: String
-                    if let applyTunnel {
-                        message = try await applyTunnel(job.settings, job.routes, job.sites, job.projects, shouldRun, job.push)
-                    } else {
-                        guard AppSettings.reviewDirectory == nil else { throw ConfigurationFailure("Publishing is disabled in review mode.") }
-                        message = try await ConfigurationService.shared.applyTunnel(
-                            settings: job.settings, routes: job.routes, sites: job.sites, projects: job.projects,
-                            running: shouldRun, push: job.push, approvedPreview: approval)
-                    }
+                    // The connector may have been stopped elsewhere since its status was last read.
+                    let restart = !job.connectorReady && (job.start || (cloudflaredRunning && !loadTunnelState().heldStopped))
+                    let message = try await publish(job, running: restart, push: job.push, approval: approval)
                     // A connector start or DNS sync with matching ingress does not
                     // establish approval for the first change to an existing tunnel.
                     if job.push, approval?.hasChanges == true { lastChangedTunnelTarget = target }
-                    cloudflaredRunning = shouldRun
+                    if !job.connectorReady { cloudflaredRunning = restart }
                     cloudflaredError = nil
-                    let status = job.push ? "Published • DNS and routes synced"
+                    let digest = TunnelState.digest(settings: cf, routes: job.routes, sites: job.sites, projects: job.projects)
+                    if job.push || !cf.hasAPIConfiguration { updateTunnelState { $0.publishedDigest = digest } }
+                    if desiredTunnelInput == input { observePublishedRoutes(digest) }
+                    let status = job.push ? (cloudflaredRunning ? "Published • DNS and routes synced" : "Published • connector stopped")
                         : (job.settings.cloudflareSettings.hasAPIConfiguration ? message : "\(message) • Cloudflare API not configured")
                     tunnelApplyState = desiredTunnelInput == input ? .applied(status) : .pending
-                    if queuedTunnel == nil, desiredTunnelInput == input {
+                    if queuedTunnel == nil, desiredTunnelInput == input, cloudflaredRunning {
                         for route in job.routes where route.active { checkRoute(route, retry: true) }
                     }
+                } catch let existing as ExistingTunnelConfiguration {
+                    guard queuedTunnel == nil else { continue }
+                    tunnelConflict = TunnelConflict(existing: existing, request: job)
+                    tunnelApplyState = .pending
                 } catch {
                     cloudflaredError = error.localizedDescription
                     tunnelApplyState = .failed(error.localizedDescription)
@@ -658,19 +790,37 @@ public final class ProcessController: ObservableObject {
             endOperation("Cloudflared")
             if cloudflaredStopQueued {
                 cloudflaredStopQueued = false
-                stopCloudflared()
+                stopConnector()
             }
         }
     }
 
+    private func publish(_ job: TunnelRequest, running: Bool, push: Bool, approval: TunnelSyncPreview?) async throws -> String {
+        if let applyTunnel {
+            return try await applyTunnel(job.settings, job.routes, job.sites, job.projects, running, push)
+        }
+        guard AppSettings.reviewDirectory == nil else { throw ConfigurationFailure("Publishing is disabled in review mode.") }
+        return try await ConfigurationService.shared.applyTunnel(
+            settings: job.settings, routes: job.routes, sites: job.sites, projects: job.projects,
+            running: running, push: push, approvedPreview: approval)
+    }
+
+    /// The user pressed Stop: the connector stays stopped until Start, whatever is edited meanwhile.
     public func stopCloudflared() {
         guard AppSettings.reviewDirectory == nil else { return }
+        updateTunnelState { $0.heldStopped = true }
+        stopConnector()
+    }
+
+    private func stopConnector() {
         if let review = tunnelReview { cancelTunnelReview(review.id) }
+        if let conflict = tunnelConflict { cancelTunnelConflict(conflict.id) }
         if tunnelTask != nil {
             // Stop once the apply in flight finishes instead of dropping the request. A queued
             // apply still saves the latest routes, but no longer starts the connector.
             cloudflaredStopQueued = true
             queuedTunnel?.start = false
+            queuedTunnel?.connectorFirst = false
             return
         }
         guard !isServiceBusy("Cloudflared") else { return }
@@ -683,7 +833,10 @@ public final class ProcessController: ObservableObject {
             } else {
                 setRunStateError("Cloudflared", "Could not stop connector: \(result.output)", clearsWhenRunning: false)
             }
-            if !running { tunnelApplyState = .unverified }
+            if !running {
+                tunnelApplyState = .unverified
+                resetRouteHealth()
+            }
             endOperation("Cloudflared")
             runQueuedTunnels()
         }
@@ -733,10 +886,10 @@ public final class ProcessController: ObservableObject {
         let processes = ProcessSnapshot.capture(ports: plans.map(\.port))
         let lifecycle = ProjectLifecycleService(snapshot: processes)
         var result = ServiceStatusSnapshot(
-            frankenphp: LocalRedirectProbe.isCaddyAdminReachable(),
-            mariadb: processes.isProcessRunning(named: "mariadbd"),
-            cloudflared: processes.runningJobs[cloudflaredLaunchAgentLabel] != nil,
-            projects: Dictionary(plans.map { ($0.projectID, lifecycle.state($0)) }, uniquingKeysWith: { _, last in last })
+            frankenphp: LocalRedirectProbe.caddyAdminState(),
+            mariadb: processes.knowsProcesses ? processes.isProcessRunning(named: "mariadbd") : nil,
+            cloudflared: processes.knowsJobs ? processes.runningJobs[cloudflaredLaunchAgentLabel] != nil : nil,
+            projects: Dictionary(plans.filter { processes.knowsProject(port: $0.port) }.map { ($0.projectID, lifecycle.state($0)) }, uniquingKeysWith: { _, last in last })
         )
         result.installedJobs = Set(plans.filter { lifecycle.hasInstalledAgent($0) }.map(\.projectID))
         return result
@@ -753,18 +906,22 @@ public final class ProcessController: ObservableObject {
             let snapshot = await hooks.captureStatus(settings, projects)
             refreshTask = nil
             guard generation == stateGeneration else { return }
-            if !isServiceBusy("FrankenPHP") {
-                observeCaddyRunning(snapshot.frankenphp)
-                if !snapshot.frankenphp, portRedirectError != nil { setPortRedirectError(nil) }
-                resolveRunStateError("FrankenPHP", running: snapshot.frankenphp)
+            if let running = snapshot.frankenphp, !isServiceBusy("FrankenPHP") { observeFrankenPHP(running) }
+            if let running = snapshot.mariadb, !isServiceBusy("MariaDB") {
+                let recentlyStarted = mariadbStarted.map { Date().timeIntervalSince($0) < 30 } ?? false
+                if recentlyStarted, mariadbRunning, !running {
+                    setRunStateError("MariaDB", Self.mariaDBStopped, clearsWhenRunning: true)
+                }
+                assign(\.mariadbRunning, running)
+                // launchd restarts a crashing server, so a glimpse of it running isn't a recovery.
+                if !recentlyStarted { resolveRunStateError("MariaDB", running: running) }
             }
-            if !isServiceBusy("MariaDB") {
-                assign(\.mariadbRunning, snapshot.mariadb)
-                resolveRunStateError("MariaDB", running: snapshot.mariadb)
-            }
-            if !isServiceBusy("Cloudflared") {
-                assign(\.cloudflaredRunning, snapshot.cloudflared)
-                resolveRunStateError("Cloudflared", running: snapshot.cloudflared)
+            if let running = snapshot.cloudflared, !isServiceBusy("Cloudflared") {
+                // Earlier checks went through a connector that is gone.
+                if cloudflaredRunning, !running { resetRouteHealth() }
+                assign(\.cloudflaredRunning, running)
+                resolveRunStateError("Cloudflared", running: running)
+                assign(\.hasServiceStatus, true)
             }
             let busy = Set(projectOperations.keys)
             assign(\.installedJobs, snapshot.installedJobs.subtracting(busy).union(installedJobs.intersection(busy)))
@@ -774,11 +931,26 @@ public final class ProcessController: ObservableObject {
                 statuses[id] = state.running
                 if let error = state.error { errors[id] = error }
                 else if errors[id]?.hasPrefix("Port ") == true { errors[id] = nil }
+                else if state.running, failedProjectStarts.remove(id) != nil { errors[id] = nil }
             }
             assign(\.projectStatuses, statuses)
             assign(\.projectErrors, errors)
         }
     }
+    private func observeFrankenPHP(_ running: Bool) {
+        let appeared = running && !frankenphpRunning
+        observeCaddyRunning(running)
+        if !running, portRedirectError != nil { setPortRedirectError(nil) }
+        resolveRunStateError("FrankenPHP", running: running)
+        guard appeared else { return }
+        // It read the saved Caddyfile when it finally started, so nothing is left to apply.
+        if let input = lateCaddyStart, queuedCaddy == nil, caddyTask == nil {
+            recordCaddyApply(input, running: true, message: "Applied to Caddy")
+        }
+        lateCaddyStart = nil
+        Task { await verifyPortRedirect() }
+    }
+
     public func refreshProjectStatuses(_ projects: [AppProject]) {
         refreshStatusSnapshot(settings: AppSettings(), projects: projects)
     }
@@ -861,11 +1033,13 @@ public final class ProcessController: ObservableObject {
             }
             if installed { installedJobs.insert(id) } else { installedJobs.remove(id) }
             finishProjectOperation(id, outcome)
+            if operation == .starting, outcome.error != nil { failedProjectStarts.insert(id) }
         }
     }
 
     private func finishProjectOperation(_ id: String, _ outcome: ProjectRuntimeState) {
         projectOperations[id] = nil
+        failedProjectStarts.remove(id)
         projectStatuses[id] = outcome.running
         projectErrors[id] = outcome.error
         stateGeneration += 1
@@ -938,6 +1112,17 @@ public final class ProcessController: ObservableObject {
         }
     }
 
+    /// Asks Caddy which turned-off sites it really doesn't serve. Unknown answers claim nothing.
+    public func refreshUnservedDomains(sites: [Site]) async {
+        let running = Set(sites.filter { $0.status == .running }.map(\.domain))
+        let off = Set(sites.map(\.domain)).subtracting(running)
+        guard AppSettings.reviewDirectory == nil else { assign(\.unservedDomains, off); return }
+        guard frankenphpRunning, !off.isEmpty else { assign(\.unservedDomains, []); return }
+        let unserved = await BlockingWork.run { RouteExplanation.unservedDomains(off, servers: RouteExplanation.liveServers()) }
+        guard !Task.isCancelled else { return }
+        assign(\.unservedDomains, unserved)
+    }
+
     /// Publication and manual retries share the same per-route check. Ignore results for
     /// routes edited/deleted while a request was in flight.
     public func checkRoute(_ route: TunnelRoute, retry: Bool = false) {
@@ -984,16 +1169,23 @@ public final class ProcessController: ObservableObject {
         let result = await SystemProcess.captureAsync(BrewServiceController.brewPath, arguments: ["services", action.rawValue, service], timeout: 120)
         guard result.status == 0 else { throw ConfigurationFailure(result.output) }
     }
-    private nonisolated static func processExists(_ name: String) -> Bool {
-        SystemProcess.capture("/usr/bin/pgrep", arguments: ["-x", name], timeout: 3).status == 0
+    /// pgrep exits 1 when nothing matches; anything else is no answer.
+    private nonisolated static func processExists(_ name: String) -> Bool? {
+        switch SystemProcess.capture("/usr/bin/pgrep", arguments: ["-x", name], timeout: 3).status {
+        case 0: return true
+        case 1: return false
+        default: return nil
+        }
     }
     private func waitForCaddy() async -> Bool {
-        for _ in 0..<20 {
-            if await hooks.isCaddyRunning() { return true }
-            try? await Task.sleep(for: .milliseconds(250))
+        for _ in 0..<Self.startPolls {
+            if await hooks.isCaddyRunning() == true { return true }
+            try? await Task.sleep(for: hooks.startPollDelay)
         }
         return false
     }
+    /// About ten seconds: a cold start with many sites takes longer than five.
+    private static let startPolls = 40
 
     // MARK: - Network (PF and DNS)
 
@@ -1002,8 +1194,7 @@ public final class ProcessController: ObservableObject {
     public func reconcileSystemNetworkState() {
         guard AppSettings.reviewDirectory == nil else { return }
         Task {
-            let running = await hooks.isCaddyRunning()
-            if !isServiceBusy("FrankenPHP") { observeCaddyRunning(running) }
+            if let running = await hooks.isCaddyRunning(), !isServiceBusy("FrankenPHP") { observeCaddyRunning(running) }
             restoreSystemRulesIfNeeded()
         }
     }
@@ -1027,16 +1218,62 @@ public final class ProcessController: ObservableObject {
         Task {
             let outcome = await hooks.repairPortRedirect(allowPrompt)
             isRestoringNetwork = false
-            if outcome.suppressesPrompt { portRedirectPromptSuppressed = true }
-            switch outcome {
-            case .notNeeded, .repaired:
-                setPortRedirectError(nil)
-            case .suppressed:
-                // Keep the more specific message from the attempt that was declined.
-                if portRedirectError == nil { setPortRedirectError(outcome.message) }
-            default:
-                setPortRedirectError(outcome.message)
-            }
+            finishRedirectRepair(outcome)
+        }
+    }
+
+    private func finishRedirectRepair(_ outcome: PortRedirectRepairOutcome) {
+        if outcome.suppressesPrompt { portRedirectPromptSuppressed = true }
+        switch outcome {
+        case .notNeeded, .repaired:
+            lastAutomaticRepair = nil
+            setPortRedirectError(nil)
+        case .suppressed:
+            // Keep the more specific message from the attempt that was declined.
+            if portRedirectError == nil { setPortRedirectError(outcome.message) }
+        default:
+            // Repeating the same finding must not cover a newer configuration error.
+            if portRedirectError != outcome.message { setPortRedirectError(outcome.message) }
+        }
+    }
+
+    /// Checks that ports 80/443 still reach FrankenPHP: a VPN or a macOS update can drop the
+    /// redirect while everything else keeps running. Repairs it through the helper only, because
+    /// a password prompt nobody asked for would be alarming.
+    public func verifyPortRedirect() async {
+        guard AppSettings.reviewDirectory == nil, frankenphpRunning, !isServiceBusy("FrankenPHP"),
+              !isRestoringNetwork, !isVerifyingRedirect else { return }
+        isVerifyingRedirect = true
+        defer { isVerifyingRedirect = false }
+        for attempt in 0..<2 {
+            if attempt > 0 { try? await Task.sleep(for: hooks.redirectRecheckDelay) }
+            if await hooks.isRedirectWorking() { finishRedirectRepair(.notNeeded); return }
+        }
+        guard frankenphpRunning, !isServiceBusy("FrankenPHP"), !isRestoringNetwork else { return }
+        // A repair that failed moments ago needs the user; keep watching, but don't keep retrying.
+        if let last = lastAutomaticRepair, Date().timeIntervalSince(last) < 15 * 60 { return }
+        lastAutomaticRepair = Date()
+        isRestoringNetwork = true
+        let outcome = await hooks.repairPortRedirect(false)
+        isRestoringNetwork = false
+        finishRedirectRepair(outcome == .suppressed && !portRedirectPromptSuppressed ? .needsPassword : outcome)
+    }
+
+    /// After the user changed the helper or PF: drops an error that no longer holds.
+    public func recheckPortRedirect() {
+        lastAutomaticRepair = nil
+        Task {
+            guard frankenphpRunning, portRedirectError != nil, await hooks.isRedirectWorking() else { return }
+            finishRedirectRepair(.notNeeded)
+        }
+    }
+
+    /// The window can be closed for days while sites are in use, so this doesn't depend on it.
+    public func watchPortRedirect(every interval: Duration = .seconds(60)) async {
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: interval) } catch { return }
+            if let running = await hooks.isCaddyRunning(), !isServiceBusy("FrankenPHP") { observeFrankenPHP(running) }
+            await verifyPortRedirect()
         }
     }
 
@@ -1067,7 +1304,7 @@ public final class ProcessController: ObservableObject {
                 timeout: 600
             )
             return PFRestorePlanner.promptOutcome(status: result.status, output: result.output,
-                                                  redirectWorking: result.status == 0 && waitForRedirect(seconds: 2))
+                                                  redirectWorking: !PFRestorePlanner.wasDeclined(result.output) && waitForRedirect(seconds: 2))
         case .unavailable(let outcome):
             return outcome
         }

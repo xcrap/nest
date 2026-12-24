@@ -28,6 +28,8 @@ public struct TunnelSyncPreview: Equatable, Sendable {
     public let hasRemoteRoutes: Bool
     public let changes: [Change]
     public let importableRoutes: [TunnelRoute]
+    /// Hostnames Cloudflare already routes to this tunnel, in any zone.
+    public let remoteHostnames: Set<String>
 
     public var hasChanges: Bool { !changes.isEmpty }
     public var requiresConfirmation: Bool { changes.contains { $0.kind != .add } }
@@ -129,7 +131,7 @@ struct TunnelSyncPlan {
         let digest = SHA256.hash(data: data).prefix(16).map { String(format: "%02x", $0) }.joined()
         preview = TunnelSyncPreview(tunnelName: settings.tunnelName, tunnelID: settings.tunnelId,
             confirmationID: digest, hasRemoteRoutes: !original.isEmpty && original != [desired.last!],
-            changes: changes, importableRoutes: imports)
+            changes: changes, importableRoutes: imports, remoteHostnames: Set(original.map(\.host)))
     }
 
     /// Match equivalent defaults, including an omitted catchall hostname. A remote

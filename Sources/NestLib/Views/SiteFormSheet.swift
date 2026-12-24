@@ -38,6 +38,7 @@ public struct SiteFormSheet: View {
 
     @FocusState private var focusedField: Field?
     private enum Field: Hashable { case name, domain, rootPath }
+    private static let documentRoots = [(title: "public/", path: "public"), (title: "Project root", path: "."), (title: "web/", path: "web")]
 
     public var body: some View {
         WorkspaceForm(
@@ -79,14 +80,12 @@ public struct SiteFormSheet: View {
             }
 
             WorkspaceFormField(title: "Document Root") {
-                Picker("Document root", selection: $documentRoot) {
-                    Text("public/").tag("public")
-                    Text("Project root").tag(".")
-                    Text("web/").tag("web")
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.large)
+                WorkspaceTabs(options: Self.documentRoots.map(\.title), selection: Binding(
+                    get: { Self.documentRoots.first { $0.path == documentRoot }?.title ?? "" },
+                    set: { title in documentRoot = Self.documentRoots.first { $0.title == title }?.path ?? documentRoot }
+                ))
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Document root")
             }
         }
         .onAppear {
@@ -136,7 +135,7 @@ public struct SiteFormSheet: View {
         let candidate = Site(
             name: name,
             domain: normalizedDomain,
-            rootPath: rootPath,
+            rootPath: NestValidation.expandedPath(rootPath),
             documentRoot: documentRoot
         )
 
@@ -168,7 +167,7 @@ public struct SiteFormSheet: View {
         case .edit(var site):
             site.name = name
             site.domain = normalizedDomain
-            site.rootPath = rootPath
+            site.rootPath = NestValidation.expandedPath(rootPath)
             site.documentRoot = documentRoot
             guard store.updateSite(site) else {
                 errorMessage = store.saveError(.sites) ?? store.saveError(.tunnelRoutes) ?? "The site could not be saved."

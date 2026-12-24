@@ -118,7 +118,7 @@ public struct CloudflareView: View {
                     processController.stopCloudflared()
                 } else {
                     guard persistSettings() else { return }
-                    processController.applyTunnels(store: store, start: true)
+                    processController.startCloudflared(store: store)
                 }
             }
             .disabled(AppSettings.reviewDirectory != nil)
@@ -260,8 +260,7 @@ public struct CloudflareView: View {
     }
 
     private func syncTunnelConfig() {
-        processController.applyTunnels(store: store,
-            push: store.settings.cloudflareSettings.hasAPIConfiguration, start: store.tunnelRoutes.contains(where: \.active))
+        processController.syncTunnels(store: store)
     }
 
     private func handleSettingsExport(_ result: Result<URL, Error>) {
@@ -278,9 +277,18 @@ public struct CloudflareView: View {
 
         do {
             let data = try Data(contentsOf: url)
+            let typedToken = documents.cloudflareDraft?.apiToken
             try store.importCloudflareSettings(from: data)
-            documents.cloudflareDraft = nil
-            statusMessage = "Cloudflare settings imported."
+            var imported = store.settings.cloudflareSettings
+            // Exports never hold the token, so one typed but not saved yet has to survive.
+            if let typedToken, typedToken != imported.apiToken {
+                imported.apiToken = typedToken
+                documents.cloudflareDraft = imported
+                statusMessage = "Cloudflare settings imported. Save to keep the API token you typed."
+            } else {
+                documents.cloudflareDraft = nil
+                statusMessage = "Cloudflare settings imported."
+            }
         } catch {
             statusMessage = error.localizedDescription
         }

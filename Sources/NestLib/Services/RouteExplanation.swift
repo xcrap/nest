@@ -60,17 +60,22 @@ public struct RouteExplanation: Sendable {
         let project: AppProject?
         let domain: String?
         if let tunnel, tunnel.kind == .php {
-            project = nil
-            domain = tunnel.linkMode == .manual ? tunnel.localDomain : (tunnel.linkedSiteDomain ?? tunnel.localDomain)
+            let local = Self.localDomain(of: tunnel)
+            domain = local
+            project = sites.contains { $0.domain == local } ? nil : projects.first { $0.localDomain == local }
         } else if let tunnel {
-            project = tunnel.linkMode == .manual ? nil : projects.first { $0.id == tunnel.linkedProjectID }
+            project = tunnel.linkMode == .manual ? projects.first { $0.port == tunnel.originPort }
+                : projects.first { $0.id == tunnel.linkedProjectID }
             domain = project?.localDomain
         } else {
             project = projects.first { $0.localDomain == host }
                 ?? (sites.contains { $0.domain == host } ? nil : projects.first { $0.hostname == host })
             domain = project == nil ? host : project?.localDomain
         }
-        let site = sites.first { $0.domain == domain }
+        // Two saved sites can share a domain; only the enabled one is served.
+        let matching = sites.filter { $0.domain == domain }
+        let site = matching.first { $0.status == .running } ?? matching.first
+        let active = observation.flatMap { observation in domain.flatMap { Self.activeRoute(host: $0, servers: observation.servers) } }
         let expected = project.map { "127.0.0.1:\($0.port)" } ?? site?.resolvedDocumentRoot
         var ports = Set<Int>()
         if let route = tunnel {
@@ -92,7 +97,9 @@ public struct RouteExplanation: Sendable {
             }
         }
         if let site {
-            let publicButOff = tunnel?.active == true && site.status != .running
+            // Without an answer from Caddy, saved intent is the best guess.
+            let publicButOff = tunnel?.active == true && tunnel?.usesFrankenPHP == true && site.status != .running
+                && !(active?.found == true || active?.catchAll == true)
             add("Site", "\(site.name) (\(site.status == .running ? "enabled" : "disabled"))"
                 + (publicButOff ? "\nWhile it is off, its public address can show a blank page. Turn it on in Sites." : ""), warning: publicButOff)
             add("Document root", site.resolvedDocumentRoot)
@@ -111,7 +118,7 @@ public struct RouteExplanation: Sendable {
         if let observation {
             if let domain, !domain.isEmpty {
                 let enabled = project != nil || site?.status == .running
-                if let active = Self.activeRoute(host: domain, servers: observation.servers) {
+                if let active {
                     if !active.found {
                         add("Active Caddy", "No matching host rule for \(domain)", warning: enabled)
                     } else {
@@ -157,23 +164,40 @@ public struct RouteExplanation: Sendable {
         let related = routes.filter { route in
             if route.publicHostname == host { return true }
             if route.kind == .php {
-                return domain != nil && (route.linkedSiteDomain ?? route.localDomain) == domain
+                return domain != nil && Self.localDomain(of: route) == domain
             }
             guard let project else { return false }
-            return route.linkedProjectID == project.id
+            return route.linkMode == .manual ? route.originPort == project.port : route.linkedProjectID == project.id
         }
         let publicHosts = related.map { "\($0.publicHostname) (\($0.active ? "enabled" : "disabled"))" }.sorted()
         add("Saved public routes", publicHosts.isEmpty ? "None" : publicHosts.joined(separator: "\n"))
         self.rows = rows
     }
 
-    private static func liveObservation(config: String) -> Observation {
-        // Never send the user's hostname anywhere. Fetch only local HTTP server configuration.
+    private static func localDomain(of route: TunnelRoute) -> String {
+        route.linkMode == .manual ? route.localDomain : (route.linkedSiteDomain ?? route.localDomain)
+    }
+
+    /// Never sends the user's hostname anywhere. Fetches only local HTTP server configuration.
+    static func liveServers() -> Data? {
         let result = SystemProcess.capture("/usr/bin/curl", arguments: [
             "-q", "--silent", "--fail", "--ipv4", "--noproxy", "*", "--max-time", "2",
             "http://localhost:2019/config/apps/http/servers/"
         ], timeout: 3)
-        return Observation(servers: result.status == 0 ? Data(result.output.utf8) : nil,
+        return result.status == 0 ? Data(result.output.utf8) : nil
+    }
+
+    /// The domains no active Caddy rule answers. Empty when Caddy could not be read, so an
+    /// unanswered question never becomes a claim about a site.
+    public static func unservedDomains(_ domains: Set<String>, servers: Data?) -> Set<String> {
+        domains.filter { domain in
+            guard let active = activeRoute(host: domain, servers: servers) else { return false }
+            return !active.found && !active.catchAll
+        }
+    }
+
+    private static func liveObservation(config: String) -> Observation {
+        Observation(servers: liveServers(),
                            overrides: try? overrideFiles(config: config)) { ports in
             try PortInspector.checkedListeningSockets(ports: ports).mapValues { pids in
                 pids.sorted().map { pid in
@@ -225,6 +249,8 @@ public struct RouteExplanation: Sendable {
 
     private struct ActiveRoute {
         var found = false
+        /// A rule without a host answers every domain that reaches FrankenPHP's HTTPS port.
+        var catchAll = false
         var roots = Set<String>()
         var upstreams = Set<String>()
     }
@@ -252,7 +278,13 @@ public struct RouteExplanation: Sendable {
                 visit(child, matched: applies)
             }
         }
-        for server in json.values { visit(server, matched: false) }
+        for server in json.values {
+            visit(server, matched: false)
+            let listensForHTTPS = (server["listen"] as? [String] ?? []).contains { $0.hasSuffix(":8443") || $0.hasSuffix(":443") }
+            if listensForHTTPS, (server["routes"] as? [Object] ?? []).contains(where: { route in
+                (route["match"] as? [Object] ?? []).isEmpty && !(route["handle"] as? [Object] ?? []).isEmpty
+            }) { active.catchAll = true }
+        }
         return active
     }
 }

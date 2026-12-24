@@ -68,14 +68,14 @@ public struct TunnelFormSheet: View {
         ) {
             HStack(alignment: .bottom, spacing: 24) {
                 WorkspaceFormField(title: "Route Type") {
-                    Picker("Route type", selection: Binding(get: { kind }, set: changeKind)) {
-                        ForEach(TunnelRouteKind.allCases) { item in
-                            Text(item == .php ? "PHP" : "App").tag(item)
+                    WorkspaceTabs(options: ["PHP", "App"], selection: Binding(
+                        get: { kind == .php ? "PHP" : "App" },
+                        set: { title in
+                            if let next = TunnelRouteKind.allCases.first(where: { ($0 == .php) == (title == "PHP") }), next != kind { changeKind(to: next) }
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    .controlSize(.large)
-                    .labelsHidden()
+                    ))
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Route type")
                 }
                 Toggle("Active", isOn: $active)
                     .toggleStyle(.workspaceSwitch)

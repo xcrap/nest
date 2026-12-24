@@ -76,8 +76,51 @@ public enum PFConfEditor {
         return lines.joined(separator: "\n")
     }
 
-    /// Reads `pfctl -s info` output. `pfctl -E` takes a new enable reference on every call, so
-    /// the helper enables PF only when it is off and otherwise just reloads the rules.
+    /// Reads `pfctl -s nat` output: whether the rules in use already consult Nest's anchor. Then
+    /// only the anchor needs loading. Reloading the whole of pf.conf would also drop rules that a
+    /// VPN or another app added since it was read.
+    public static func referencesAnchor(natRules: String) -> Bool {
+        natRules.split(whereSeparator: \.isNewline).contains {
+            let fields = $0.split(whereSeparator: \.isWhitespace)
+            return fields.count >= 2 && fields[0] == "rdr-anchor" && fields[1] == "\"\(anchorName)\""
+        }
+    }
+
+    /// Reads the token that `pfctl -E` prints. PF stays on until every token is given back.
+    public static func enableToken(output: String) -> String? {
+        for line in output.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, parts[0] == "Token", !parts[1].isEmpty, parts[1].allSatisfy(\.isNumber) { return parts[1] }
+        }
+        return nil
+    }
+
+    /// Nest's own hold on PF, valid until the Mac restarts.
+    public struct EnableReference: Equatable {
+        public let bootSession: String
+        public let token: String
+
+        public init(bootSession: String, token: String) {
+            self.bootSession = bootSession
+            self.token = token
+        }
+
+        public init?(saved: String) {
+            let fields = saved.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard fields.count == 2, fields[1].allSatisfy(\.isNumber) else { return nil }
+            self.init(bootSession: fields[0], token: fields[1])
+        }
+
+        public var saved: String { "\(bootSession) \(token)\n" }
+    }
+
+    /// One hold per restart is enough. Without its own, Nest's redirect would stop as soon as
+    /// whichever app turned PF on lets go of it; a new one on every run would never be given back.
+    public static func needsEnableReference(_ reference: EnableReference?, bootSession: String, isEnabled: Bool) -> Bool {
+        !isEnabled || bootSession.isEmpty || reference?.bootSession != bootSession
+    }
+
+    /// Reads `pfctl -s info` output.
     public static func isEnabled(statusInfo: String) -> Bool {
         statusInfo.split(whereSeparator: \.isNewline).contains {
             $0.trimmingCharacters(in: .whitespaces).hasPrefix("Status: Enabled")

@@ -17,6 +17,8 @@ public enum PortRedirectRepairOutcome: Equatable, Sendable {
     case notWired
     /// An earlier administrator prompt was declined or could not help; not asked again.
     case suppressed
+    /// The redirect was lost while Nest was open. Only the user can start a repair that prompts.
+    case needsPassword
     case declined
     /// PF reloaded, yet ports 80/443 still do not reach Caddy (another server may own them).
     case ineffective
@@ -36,6 +38,8 @@ public enum PortRedirectRepairOutcome: Equatable, Sendable {
             return nil
         case .suppressed:
             return "Ports 80/443 don't reach FrankenPHP. Restoring PF was cancelled or did not help earlier, so Nest won't ask for an administrator password again this session."
+        case .needsPassword:
+            return "Ports 80/443 stopped reaching FrankenPHP. Choose Retry Repair in Settings → Environment to restore them; macOS will ask for an administrator password."
         case .helperFailed:
             return "Ports 80/443 don't reach FrankenPHP and the Nest helper could not restore the redirect. Re-run it from the Port Redirect (PF) check."
         case .notWired:
@@ -78,24 +82,40 @@ public enum PFRestorePlanner {
     ]
 
     /// The Port Redirect (PF) environment check's criteria: pf.conf declares and loads one of
-    /// Nest's anchors, and that anchor file exists. Commented-out lines do not count.
+    /// Nest's anchors, and that anchor file exists. Commented-out lines do not count, and neither
+    /// does a declaration out of order: pfctl then rejects the whole file.
     public static func pfConfLoadsNestAnchor(_ content: String, anchorExists: (String) -> Bool) -> Bool {
-        let statements = Set(content.split(whereSeparator: \.isNewline).map { line in
+        let statements = content.split(whereSeparator: \.isNewline).map { line in
             (line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
                 .trimmingCharacters(in: .whitespaces)
-        })
+        }
+        func keyword(_ statement: String) -> String {
+            statement.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+        }
+        /// Translation rules go after normalization and before dummynet and filter rules.
+        func isInOrder(_ index: Int) -> Bool {
+            statements.contains("set require-order no") ||
+                (!statements[..<index].contains { ["anchor", "dummynet-anchor", "dummynet", "pass", "block", "antispoof"].contains(keyword($0)) }
+                    && !statements[index...].contains { ["scrub", "scrub-anchor", "no-scrub"].contains(keyword($0)) })
+        }
         return nestAnchors.contains { anchor in
-            statements.contains("rdr-anchor \"\(anchor.name)\"")
+            statements.firstIndex(of: "rdr-anchor \"\(anchor.name)\"").map(isInOrder) == true
                 && statements.contains("load anchor \"\(anchor.name)\" from \"\(anchor.path)\"")
                 && anchorExists(anchor.path)
         }
     }
 
+    public static func wasDeclined(_ output: String) -> Bool {
+        output.contains("(-128)") || output.localizedCaseInsensitiveContains("user canceled")
+    }
+
     /// Classifies the `osascript … with administrator privileges` result. Cancelling the
     /// prompt fails with AppleScript error -128.
     public static func promptOutcome(status: Int32, output: String, redirectWorking: Bool) -> PortRedirectRepairOutcome {
-        if status == 0 { return redirectWorking ? .repaired : .ineffective }
-        if output.contains("(-128)") || output.localizedCaseInsensitiveContains("user canceled") { return .declined }
+        if wasDeclined(output) { return .declined }
+        // pfctl also reports a failure when PF was already on, after it has loaded the rules.
+        if redirectWorking { return .repaired }
+        if status == 0 { return .ineffective }
         let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
         return .failed(detail.isEmpty ? "exit status \(status)" : detail)
     }

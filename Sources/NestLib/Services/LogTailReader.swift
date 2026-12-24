@@ -125,7 +125,7 @@ public enum LogTailReader {
             return (.appended((state.heldNewline ? "\n" : "") + notable.text), next)
         }
 
-        var text = (state.heldNewline ? "\n" : "") + LogLine.plainText(String(decoding: chunk, as: UTF8.self))
+        var text = (state.heldNewline ? "\n" : "") + LogLine.plainText(decoded(chunk))
         next.heldNewline = removeTrailingNewline(&text)
         return (text.isEmpty ? .unchanged : .appended(text), next)
     }
@@ -144,8 +144,9 @@ public enum LogTailReader {
         try handle.seek(toOffset: start)
         let data = try handle.read(upToCount: Int(size - start)) ?? Data()
         let chunk = data.prefix(completeLinesLength(data))
-        // Reading from the middle of the file starts mid-line; leave that fragment out.
-        let firstLine = start > 0 ? chunk.firstIndex(of: 0x0A).map { chunk.index(after: $0) } ?? chunk.endIndex : chunk.startIndex
+        // Reading from the middle of the file starts mid-line; leave that fragment out. Zero bytes
+        // are a hole instead, and what follows them is a whole line.
+        let firstLine = start > 0 && chunk.first != 0 ? chunk.firstIndex(of: 0x0A).map { chunk.index(after: $0) } ?? chunk.endIndex : chunk.startIndex
         let notable = notableLines(in: chunk[firstLine...], maxBytes: maxBytes, maxLines: maxLines)
         let state = LogTailState(
             offset: start + UInt64(chunk.count),
@@ -156,6 +157,15 @@ public enum LogTailReader {
             hiddenLines: notable.hidden
         )
         return (.replaced(notable.text), state)
+    }
+
+    /// One line can be as large as the whole file; laying it out would freeze the window.
+    private static let maxLineBytes = 64 * 1024
+
+    /// A process that keeps writing at its old position after a log is emptied leaves a hole of
+    /// zero bytes before its next line.
+    private static func decoded(_ chunk: Data) -> String {
+        String(decoding: chunk.contains(0) ? chunk.filter { $0 != 0 } : chunk, as: UTF8.self)
     }
 
     /// Reads complete lines from the end of `data` until a limit is reached, skipping routine ones.
@@ -170,14 +180,21 @@ public enum LogTailReader {
             while end >= 0, !bytes.isEmpty, kept.count < maxLines, keptBytes < maxBytes {
                 var start = end
                 while start > 0, bytes[start - 1] != 0x0A { start -= 1 }
+                let next = start - 1
+                while start < end, bytes[start] == 0 { start += 1 }
+                let isHole = start == end && end - next > 1
                 let line = UnsafeBufferPointer(rebasing: bytes[start..<end])
-                if LogLine.isRoutine(line) {
+                if isHole {
+                    // Nothing was written here.
+                } else if LogLine.isRoutine(line) {
                     hidden += 1
                 } else {
-                    kept.append(LogLine.plainText(String(decoding: line, as: UTF8.self)))
-                    keptBytes += line.count + 1
+                    let shown = line.prefix(min(maxLineBytes, maxBytes))
+                    let text = LogLine.plainText(String(decoding: shown.lazy.filter { $0 != 0 }, as: UTF8.self))
+                    kept.append(shown.count < line.count ? text + " … (line shortened)" : text)
+                    keptBytes += shown.count + 1
                 }
-                end = start - 1
+                end = next
             }
             return (kept.reversed().joined(separator: "\n"), hidden)
         }
@@ -197,9 +214,9 @@ public enum LogTailReader {
         let consumed = completeLength(data)
         let chunk = data.prefix(consumed)
 
-        var text = LogLine.plainText(String(decoding: chunk, as: UTF8.self))
-        // Reading from the middle of the file starts mid-line; drop that fragment.
-        if start > 0, let firstNewline = text.utf8.firstIndex(of: 0x0A) {
+        var text = LogLine.plainText(decoded(chunk))
+        // Reading from the middle of the file starts mid-line; drop that fragment, unless it is a hole.
+        if start > 0, chunk.first != 0, let firstNewline = text.utf8.firstIndex(of: 0x0A) {
             text.removeSubrange(...firstNewline)
         }
         let holdsNewline = removeTrailingNewline(&text)
@@ -326,8 +343,9 @@ public enum LogTailReader {
         return text.trimmingCharacters(in: .newlines)
     }
 
-    /// Empties a log in place. Services keep their file open in append mode, so replacing the
-    /// file would leave them writing to an unlinked inode that no viewer can see.
+    /// Empties a log in place: replacing the file would leave services writing to an unlinked
+    /// inode that no viewer can see. FrankenPHP reopens its log without append mode when it rotates,
+    /// so its next line can follow a hole as large as the cleared log. Reading skips such holes.
     public static func truncate(path: String) throws {
         let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
         defer { try? handle.close() }

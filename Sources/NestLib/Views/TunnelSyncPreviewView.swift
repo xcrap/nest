@@ -95,7 +95,7 @@ public struct TunnelSyncPreviewView: View {
                 }
                 if preview.requiresConfirmation {
                     Button("Replace Rules", role: .destructive, action: onPublish)
-                        .buttonStyle(.borderedProminent).controlSize(.large).tint(.red)
+                        .buttonStyle(WorkspaceButtonStyle(primary: true, destructive: true))
                 } else {
                     Button("Publish", action: onPublish)
                         .buttonStyle(WorkspaceButtonStyle(primary: true))

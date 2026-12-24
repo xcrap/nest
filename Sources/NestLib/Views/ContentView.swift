@@ -35,6 +35,13 @@ public struct ContentView: View {
 
     @SceneStorage("nestSidebarVisible") private var sidebarVisible = true
     @AppStorage("workspaceAppearance") private var appearance = "system"
+    /// A form or an alert is attached to the main window.
+    @State private var sheetOpen = false
+
+    private func sheetChanged(_ notification: Notification, open: Bool) {
+        guard let window = notification.object as? NSWindow, window.title == "Nest" else { return }
+        sheetOpen = open || window.attachedSheet != nil
+    }
 
     public var body: some View {
         HSplitView {
@@ -57,8 +64,11 @@ public struct ContentView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(appearance == "system" ? nil : (appearance == "light" ? .light : .dark))
-        .focusedSceneValue(\.nestSidebarVisible, $sidebarVisible)
-        .focusedSceneValue(\.sidebarSelection, $selection)
+        // Changing section removes the view a form belongs to, and what was typed in it.
+        .focusedSceneValue(\.nestSidebarVisible, sheetOpen ? nil : $sidebarVisible)
+        .focusedSceneValue(\.sidebarSelection, sheetOpen ? nil : $selection)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willBeginSheetNotification)) { sheetChanged($0, open: true) }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { sheetChanged($0, open: false) }
         .background(TunnelReviewPresenter())
         .onAppear { processController.markTunnelsPending(store: store) }
         .onChange(of: store.sites) {
@@ -301,7 +311,7 @@ private struct SidebarServicesView: View {
                 if processController.cloudflaredRunning {
                     processController.stopCloudflared()
                 } else {
-                    processController.applyTunnels(store: store, start: true)
+                    processController.startCloudflared(store: store)
                 }
             }
             serviceRow("MariaDB", running: processController.mariadbRunning, error: processController.mariadbError) {
@@ -375,6 +385,14 @@ private struct TunnelReviewPresenter: View {
                     controller.cancelTunnelReview(review.id)
                 })
                 .interactiveDismissDisabled()
+            }
+            .alert("Replace the existing Cloudflare config?",
+                   isPresented: Binding(get: { controller.tunnelConflict != nil }, set: { _ in }),
+                   presenting: controller.tunnelConflict) { conflict in
+                Button("Replace", role: .destructive) { controller.replaceExistingTunnelConfiguration(conflict.id) }
+                Button("Cancel", role: .cancel) { controller.cancelTunnelConflict(conflict.id) }
+            } message: { conflict in
+                Text(conflict.existing.summary + "\n\nTo keep them, cancel, then add those hostnames as routes in Nest or choose another config path in Settings → Cloudflare. If you replace the file, a copy stays in .nest-backups.")
             }
     }
 }

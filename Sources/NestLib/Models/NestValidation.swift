@@ -39,6 +39,12 @@ public enum NestValidation {
         domain.hasSuffix(".test") ? String(domain.dropLast(".test".count)) : domain
     }
 
+    /// Caddy, launchd and cloudflared read `~` as a folder name, so a typed one is expanded first.
+    public static func expandedPath(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("~") ? (trimmed as NSString).expandingTildeInPath : trimmed
+    }
+
     public static func normalizedRelativePath(_ value: String, fallback: String = ".") -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? fallback : trimmed
@@ -174,8 +180,8 @@ public enum NestValidation {
         updated.tunnelId = settings.tunnelId.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.tunnelName = settings.tunnelName.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.tunnelDomain = normalizedDomain(settings.tunnelDomain)
-        updated.configPath = settings.configPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.credentialsFilePath = settings.credentialsFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.configPath = expandedPath(settings.configPath)
+        updated.credentialsFilePath = expandedPath(settings.credentialsFilePath)
         return updated
     }
 
@@ -208,7 +214,8 @@ public enum NestValidation {
     public static func absolutePathIssues(_ value: String, field: String) -> [String] {
         var issues = pathIssues(value, field: field)
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, !(trimmed as NSString).isAbsolutePath {
+        // `isAbsolutePath` also accepts `~`.
+        if !trimmed.isEmpty, !trimmed.hasPrefix("/") {
             issues.append("\(field) must be an absolute path.")
         }
         return issues

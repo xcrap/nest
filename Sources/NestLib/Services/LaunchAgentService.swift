@@ -101,9 +101,24 @@ public enum LaunchAgentService {
 
     @discardableResult
     public static func stop(label: String, removePlist: Bool = true) -> CommandResult {
-        let plistPath = plistPath(for: label)
+        stop(label: label, removePlist: removePlist, directory: launchAgentsDirectory) {
+            SystemProcess.capture("/bin/launchctl", arguments: $0, timeout: $0.first == "print" ? 3 : 30)
+        }
+    }
+
+    /// launchd took the request: 36 means that the job is still shutting down, 3 that it already
+    /// went. Callers wait for the processes themselves, so neither is a failure.
+    private static func acceptedBootout(_ result: CommandResult) -> Bool {
+        [0, 3, 36].contains(result.status) || result.output.localizedCaseInsensitiveContains("no such process")
+            || result.output.localizedCaseInsensitiveContains("operation now in progress")
+    }
+
+    /// `stop` with its plist directory and `launchctl` replaceable, for tests.
+    public static func stop(label: String, removePlist: Bool = true, directory: String,
+                            launchctl: ([String]) -> CommandResult) -> CommandResult {
+        let plistPath = (directory as NSString).appendingPathComponent("\(label).plist")
         let serviceTarget = serviceTarget(for: label)
-        let inspection = SystemProcess.capture("/bin/launchctl", arguments: ["print", serviceTarget], timeout: 3)
+        let inspection = launchctl(["print", serviceTarget])
         if inspection.status != 0 {
             guard inspection.output.contains("Could not find service") else { return inspection }
             if removePlist, FileManager.default.fileExists(atPath: plistPath) {
@@ -112,12 +127,11 @@ public enum LaunchAgentService {
             }
             return CommandResult(status: 0, output: "Service is already stopped.")
         }
-        _ = SystemProcess.capture("/bin/launchctl", arguments: ["disable", serviceTarget])
+        _ = launchctl(["disable", serviceTarget])
 
-        var result = SystemProcess.capture("/bin/launchctl", arguments: ["bootout", serviceTarget])
-        if result.status != 0 {
-            result = SystemProcess.capture("/bin/launchctl", arguments: ["bootout", domainTarget, plistPath])
-        }
+        var result = launchctl(["bootout", serviceTarget])
+        if !acceptedBootout(result) { result = launchctl(["bootout", domainTarget, plistPath]) }
+        if acceptedBootout(result) { result = CommandResult(status: 0, output: result.output) }
 
         if removePlist && result.status == 0 && FileManager.default.fileExists(atPath: plistPath) {
             do { try FileManager.default.removeItem(atPath: plistPath) }
@@ -169,9 +183,10 @@ public enum LaunchAgentService {
     }
 
     /// Main PIDs of every running job in the user's launchd domain, from a single `launchctl list`.
-    public static func runningJobs() -> [String: Int32] {
+    /// nil when launchctl gave no answer, so "unknown" is never mistaken for "nothing runs".
+    public static func runningJobs() -> [String: Int32]? {
         let result = SystemProcess.capture("/bin/launchctl", arguments: ["list"], timeout: 3)
-        guard result.status == 0 else { return [:] }
+        guard result.status == 0 else { return nil }
         return parseRunningJobs(result.output)
     }
 
@@ -195,9 +210,9 @@ public enum LaunchAgentService {
 
     /// The parent → children map plus every executable name, from a single `ps` call, so a
     /// status refresh needs no separate `pgrep`.
-    public static func processTable() -> (children: [Int32: [Int32]], names: Set<String>) {
+    public static func processTable() -> (children: [Int32: [Int32]], names: Set<String>)? {
         let table = SystemProcess.capture("/bin/ps", arguments: ["-axco", "pid=,ppid=,comm="], timeout: 3)
-        guard table.status == 0 else { return ([:], []) }
+        guard table.status == 0 else { return nil }
         return parseProcessTable(table.output)
     }
 

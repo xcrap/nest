@@ -1,13 +1,14 @@
 import Foundation
 
 public enum RouteHealth: Equatable, Sendable {
-    case checking, reachable(Int), httpError(Int), macDNS, dnsPending, failed(String)
+    case checking, reachable(Int), httpError(Int), localRedirect(String), macDNS, dnsPending, failed(String)
 
     public var label: String {
         switch self {
         case .checking: return "Checking…"
         case .reachable(let status): return "Reachable • HTTP \(status)"
         case .httpError(let status): return "HTTP \(status) • check the site or tunnel"
+        case .localRedirect(let host): return "Redirects visitors to \(host), which only works on this Mac"
         case .macDNS: return "Public DNS ready • Mac lookup failed"
         case .dnsPending: return "Waiting for public DNS • retry shortly"
         case .failed(let message): return message
@@ -21,11 +22,13 @@ public struct RouteHealthService {
     public typealias Request = (URLRequest) async throws -> (Data, URLResponse)
     private let request: Request
 
-    public init(request: @escaping Request = { request in
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.invalidateAndCancel() }
-        return try await session.data(for: request)
-    }) { self.request = request }
+    public init(request: Request? = nil) {
+        self.request = request ?? { request in
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.invalidateAndCancel() }
+            return try await session.data(for: request, delegate: SameHostRedirects())
+        }
+    }
 
     public func check(hostname: String) async -> RouteHealth {
         guard NestValidation.domainIssues(hostname, field: "Hostname").isEmpty,
@@ -35,6 +38,13 @@ public struct RouteHealthService {
         do {
             let (_, response) = try await request(probe)
             guard let http = response as? HTTPURLResponse else { return .failed("Unexpected response") }
+            // The response is the redirect itself when it leaves the hostname; following it on this
+            // Mac would reach a .test site that no visitor can open.
+            if (300..<400).contains(http.statusCode),
+               let location = http.value(forHTTPHeaderField: "Location"),
+               let target = URL(string: location, relativeTo: url)?.host?.lowercased(), Self.isLocal(target) {
+                return .localRedirect(target)
+            }
             return (200..<400).contains(http.statusCode) ? .reachable(http.statusCode) : .httpError(http.statusCode)
         } catch {
             let failure = error as NSError
@@ -61,6 +71,18 @@ public struct RouteHealthService {
                 }
                 return .dnsPending
             } catch { return .failed("Mac DNS lookup failed; public DNS could not be checked") }
+        }
+    }
+
+    static func isLocal(_ host: String) -> Bool {
+        ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host) || host.hasSuffix(".test") || host.hasSuffix(".localhost")
+    }
+
+    private final class SameHostRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            let staysOnHost = request.url?.host?.lowercased() == response.url?.host?.lowercased()
+            completionHandler(staysOnHost ? request : nil)
         }
     }
 

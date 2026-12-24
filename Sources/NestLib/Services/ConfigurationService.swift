@@ -1,9 +1,75 @@
+import CryptoKit
 import Foundation
 
 public struct ConfigurationFailure: LocalizedError {
     public let message: String
     public init(_ message: String) { self.message = message }
     public var errorDescription: String? { message }
+}
+
+/// A cloudflared config that Nest didn't write and that holds things Nest would drop. Values are
+/// never included, because the file can contain credentials.
+public struct ExistingTunnelConfiguration: LocalizedError, Equatable, Sendable {
+    public let path: String
+    /// Hostnames the file serves that no enabled Nest route covers.
+    public let hostnames: [String]
+    /// Names of other settings in the file, such as `warp-routing`.
+    public let otherSettings: [String]
+    public let usesAnotherTunnel: Bool
+    /// Identifies the exact content the user is asked about.
+    let digest: String
+
+    init?(text: String, path: String, settings: CloudflareSettings, servedHostnames: [String]) {
+        func value(_ raw: Substring) -> String {
+            var text = raw.trimmingCharacters(in: .whitespaces)
+            if let quote = text.first, quote == "\"" || quote == "'" {
+                text = String(text.dropFirst().prefix { $0 != quote })
+            } else if let comment = text.range(of: #"\s#"#, options: .regularExpression) {
+                text = text[..<comment.lowerBound].trimmingCharacters(in: .whitespaces)
+            }
+            return text
+        }
+        var hostnames: [String] = [], other: [String] = [], anotherTunnel = false
+        let served = Set(servedHostnames.map { $0.lowercased() })
+        let ownTunnel = [settings.tunnelName, settings.tunnelId]
+        func addInlineRules() { if !other.contains("inline rules") { other.append("inline rules") } }
+        for line in text.split(whereSeparator: \.isNewline) {
+            let body = line.drop { $0.isWhitespace || $0 == "-" }
+            // Rules such as `- {hostname: …}` aren't read any further; asking is enough.
+            if body.first == "{" || body.first == "[" { addInlineRules(); continue }
+            guard !body.hasPrefix("#"), let colon = body.firstIndex(of: ":") else { continue }
+            let key = String(body[..<colon]), content = value(body[body.index(after: colon)...])
+            if line.first?.isWhitespace == false, line.first != "-" {
+                if key == "ingress", !content.isEmpty { addInlineRules() }
+                if key == "tunnel" { anotherTunnel = !content.isEmpty && !ownTunnel.contains(content) }
+                else if !["credentials-file", "protocol", "ingress"].contains(key), !other.contains(key) { other.append(key) }
+            } else if key == "hostname" {
+                if !served.contains(content.lowercased()), !hostnames.contains(content) { hostnames.append(content) }
+            } else if key == "path" {
+                if !other.contains("path rules") { other.append("path rules") }
+            } else if key == "service", line.drop(while: \.isWhitespace).first == "-", content != "http_status:404" {
+                if !other.contains("a catch-all rule") { other.append("a catch-all rule") }
+            }
+        }
+        guard !hostnames.isEmpty || !other.isEmpty || anotherTunnel else { return nil }
+        self.path = path
+        self.hostnames = hostnames
+        self.otherSettings = other
+        self.usesAnotherTunnel = anotherTunnel
+        self.digest = ConfigurationService.digest(Data(text.utf8))
+    }
+
+    public var summary: String {
+        var lines = ["Nest didn't write \(path)."]
+        if usesAnotherTunnel { lines.append("It runs a different tunnel from the one in Settings.") }
+        if !hostnames.isEmpty { lines.append("These hostnames would stop working: \(hostnames.joined(separator: ", ")).") }
+        if !otherSettings.isEmpty { lines.append("These settings would be removed: \(otherSettings.joined(separator: ", ")).") }
+        return lines.joined(separator: " ")
+    }
+
+    public var errorDescription: String? {
+        summary + " Nothing was changed. Add those hostnames as routes in Nest, or choose another config path in Settings → Cloudflare."
+    }
 }
 
 public enum ApplyState: Equatable {
@@ -75,15 +141,67 @@ public actor ConfigurationService {
     }
 
     private nonisolated static func backUp(_ content: Data, path: String) throws {
-        let previous = URL(fileURLWithPath: backupPath(for: path))
-        let first = URL(fileURLWithPath: firstBackupPath(for: path))
-        try FileManager.default.createDirectory(at: previous.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: first.path) {
+        let previous = backupPath(for: path)
+        let first = firstBackupPath(for: path)
+        if !FileManager.default.fileExists(atPath: first) {
             // Versions of Nest without a first backup may have left an older copy than the current file.
-            let oldest = (try? Data(contentsOf: previous)) ?? content
-            try oldest.write(to: first, options: .atomic)
+            let oldest = (try? Data(contentsOf: URL(fileURLWithPath: previous))) ?? content
+            try writeBackup(oldest, to: first)
         }
-        try content.write(to: previous, options: .atomic)
+        try writeBackup(content, to: previous)
+    }
+
+    /// Backups can hold passwords from the original files, so only this account may read them.
+    private nonisolated static func writeBackup(_ content: Data, to path: String) throws {
+        let fm = FileManager.default
+        let file = URL(fileURLWithPath: path)
+        let directory = file.deletingLastPathComponent()
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Also closes folders and files left readable by earlier versions.
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try content.write(to: file, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+    }
+
+    public nonisolated static func digest(_ content: Data) -> String {
+        SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Holds a digest of the last content Nest generated for a file, to tell its output from the user's.
+    nonisolated static func writtenMarkerPath(for path: String) -> String {
+        (backupPath(for: path) as NSString).deletingPathExtension + ".written"
+    }
+
+    private nonisolated static func recordWritten(_ content: String, path: String) {
+        // Without a marker the next apply only keeps an extra copy or asks again.
+        try? writeBackup(Data(digest(Data(content.utf8)).utf8), to: writtenMarkerPath(for: path))
+    }
+
+    private nonisolated static func writtenDigest(for path: String) -> String? {
+        try? String(contentsOfFile: writtenMarkerPath(for: path), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Where a hand-edited copy of a generated file is kept. Named by content, so retrying an
+    /// apply doesn't pile up copies.
+    public nonisolated static func editedCopyPath(for path: String, content: Data) -> String {
+        (backupPath(for: path) as NSString).deletingPathExtension + ".edited-" + digest(content).prefix(8)
+    }
+
+    /// Keeps a copy of a generated file that no longer matches what Nest last wrote.
+    /// Returns its path only when the change is known to be the user's.
+    private nonisolated static func keepEditedCopy(of path: String, replacedBy content: String) throws -> String? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let current = try Data(contentsOf: URL(fileURLWithPath: path))
+        guard current != Data(content.utf8) else { return nil }
+        let written = writtenDigest(for: path)
+        guard written != digest(current) else { return nil }
+        // A file seen for the first time is about to become the first backup. If only a previous
+        // version exists, from an earlier Nest, that one becomes the first backup instead.
+        guard [firstBackupPath(for: path), backupPath(for: path)].contains(where: FileManager.default.fileExists) else { return nil }
+        let copy = editedCopyPath(for: path, content: current)
+        if !FileManager.default.fileExists(atPath: copy) { try writeBackup(current, to: copy) }
+        // Earlier versions left no marker, so their own output lands here too. Keep it without comment.
+        return written == nil ? nil : copy
     }
 
     /// The editor's last observed bytes, checked again after staged validation.
@@ -112,6 +230,8 @@ public actor ConfigurationService {
         // Saving unchanged content rewrites nothing, so the backup keeps the real previous
         // version for "Restore Previous Version". The apply still runs (e.g. a re-apply).
         let changed = old != new
+        let previousPath = Self.backupPath(for: path)
+        let earlierBackup = try? Data(contentsOf: URL(fileURLWithPath: previousPath))
         if changed {
             if let old { try Self.backUp(old, path: path) }
             try LinkedFile.write(new, to: path)
@@ -126,6 +246,8 @@ public actor ConfigurationService {
                 }
                 if let old { try LinkedFile.write(old, to: path) }
                 else { try LinkedFile.remove(path) }
+                // The live file is the old version again, so its backup must be the one before that.
+                if let earlierBackup { try Self.writeBackup(earlierBackup, to: previousPath) }
             } catch let restoreError {
                 throw ConfigurationFailure("Apply failed: \(error.localizedDescription). Restore also failed: \(restoreError.localizedDescription). Backup: \(Self.backupPath(for: path))")
             }
@@ -142,8 +264,18 @@ public actor ConfigurationService {
         try renderer.writeSupportFiles()
         let content = renderer.render(sites: sites, projects: projects)
         try await validateCaddy(content, binary: settings.runtimePaths.frankenphpBinary)
+        let edited = try Self.keepEditedCopy(of: renderer.caddyfilePath, replacedBy: content)
         try await commit(content: content, path: renderer.caddyfilePath, apply: running ? reload : nil)
-        return running ? "Applied to Caddy" : "Saved • FrankenPHP stopped"
+        Self.recordWritten(content, path: renderer.caddyfilePath)
+        return (running ? "Applied to Caddy" : "Saved • FrankenPHP stopped")
+            + (edited.map { Self.editedNotePrefix + $0 } ?? "")
+    }
+
+    private static let editedNotePrefix = " • your Caddyfile edits were replaced; copy kept at "
+
+    /// The part of an apply message about replaced edits, for a caller that words the rest itself.
+    nonisolated static func editedNote(in message: String) -> String {
+        message.range(of: editedNotePrefix).map { String(message[$0.lowerBound...]) } ?? ""
     }
 
     public func validateCaddy(_ content: String, binary: String) async throws {
@@ -162,7 +294,11 @@ public actor ConfigurationService {
         var config = settings.caddyConfigDirectory
         while config.count > 1 && config.hasSuffix("/") { config.removeLast() }
         let caddyPath = config + "/Caddyfile"
-        let active = try String(contentsOfFile: caddyPath, encoding: .utf8)
+        // Before the first apply there is no Caddyfile yet; check against the one Nest would start with.
+        let hasCaddyfile = FileManager.default.fileExists(atPath: caddyPath)
+        let active = hasCaddyfile ? try String(contentsOfFile: caddyPath, encoding: .utf8)
+            : ConfigRenderer(configDirectory: settings.caddyConfigDirectory, frankenphpLogPath: settings.runtimePaths.frankenphpLog)
+                .render(sites: [], projects: [])
         // Validate an isolated copy of all imports; never put a candidate in a live wildcard directory.
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("nest-editor-\(UUID().uuidString)")
@@ -176,8 +312,10 @@ public actor ConfigurationService {
             let staged = directory.appendingPathComponent(name)
             // Copy the contents of linked directories. Copying a symlink would write the
             // draft through it to the original before validation, backup or conflict checks.
-            if name == "snippets" || fm.fileExists(atPath: live) {
+            if fm.fileExists(atPath: live) {
                 try fm.copyItem(at: URL(fileURLWithPath: live).resolvingSymlinksInPath(), to: staged)
+            } else if name == "snippets" {
+                try fm.createDirectory(at: staged, withIntermediateDirectories: true)
             }
             // Redirect the wildcard even when creating the first override.
             mappings.append((live, staged.path))
@@ -226,7 +364,8 @@ public actor ConfigurationService {
         }
         try await validateCaddy(candidate, binary: settings.runtimePaths.frankenphpBinary)
         let reload = self.reload
-        try await commit(content: content, path: path, baseline: baseline, apply: running ? { _ in try await reload(active) } : nil)
+        try await commit(content: content, path: path, baseline: baseline, apply: running && hasCaddyfile ? { _ in try await reload(active) } : nil)
+        guard hasCaddyfile else { return "Saved • used once Nest writes your first Caddyfile" }
         return running ? "Saved and applied" : "Saved • FrankenPHP stopped"
     }
 
@@ -288,6 +427,12 @@ public actor ConfigurationService {
         let issues = renderer.validationIssues(routes: routes, sites: sites, projects: projects)
         guard issues.isEmpty else { throw ConfigurationFailure(issues.joined(separator: " ")) }
         let content = renderer.render(routes: routes, sites: sites, projects: projects)
+        let configPath = settings.cloudflareSettings.configPath
+        if let existing = try existingConfiguration(at: configPath, settings: settings.cloudflareSettings,
+                                                    servedHostnames: renderer.resolvedRoutes(routes: routes, sites: sites, projects: projects).map(\.hostname)),
+           !approvedReplacements.contains(existing.digest) {
+            throw existing
+        }
         let candidate = FileManager.default.temporaryDirectory.appendingPathComponent("nest-tunnel-\(UUID().uuidString).yaml")
         defer { try? FileManager.default.removeItem(at: candidate) }
         try content.write(to: candidate, atomically: true, encoding: .utf8)
@@ -298,7 +443,9 @@ public actor ConfigurationService {
         let previous = running && restart == nil ? try await ConnectorRecovery.capture() : nil
         var attemptedRestart = false
         do {
-            try await commit(content: content, path: settings.cloudflareSettings.configPath, apply: { _ in
+            // The user may have edited or written this file; the previous version lasts only until the next change.
+            _ = try Self.keepEditedCopy(of: configPath, replacedBy: content)
+            try await commit(content: content, path: configPath, apply: { _ in
                 if running {
                     attemptedRestart = true
                     if let restart { try await restart() }
@@ -317,5 +464,24 @@ public actor ConfigurationService {
             }
             throw error
         }
+        Self.recordWritten(content, path: configPath)
+    }
+
+    private var approvedReplacements: Set<String> = []
+
+    /// Allows the next apply to replace exactly the file the user was shown.
+    public func approveReplacement(of existing: ExistingTunnelConfiguration) {
+        approvedReplacements.insert(existing.digest)
+    }
+
+    private func existingConfiguration(at path: String, settings: CloudflareSettings,
+                                       servedHostnames: [String]) throws -> ExistingTunnelConfiguration? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let current = try Data(contentsOf: URL(fileURLWithPath: path))
+        let text = String(decoding: current, as: UTF8.self)
+        if let written = Self.writtenDigest(for: path) {
+            if written == Self.digest(current) { return nil }
+        } else if TunnelConfigRenderer.isGenerated(text) { return nil }
+        return ExistingTunnelConfiguration(text: text, path: path, settings: settings, servedHostnames: servedHostnames)
     }
 }

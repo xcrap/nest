@@ -116,8 +116,10 @@ public struct PrerequisiteChecker {
 
         func apply(_ text: String, allowIncludes: Bool) {
             for rawLine in text.split(whereSeparator: \.isNewline) {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
-                guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+                // `#` starts a comment only after whitespace: in `address=/#/127.0.0.1` it is a wildcard.
+                let line = rawLine.replacingOccurrences(of: #"(^|\s)#.*"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+                guard !line.isEmpty else { continue }
                 let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
                 guard parts.count == 2 else { continue }
                 switch parts[0] {
@@ -222,9 +224,10 @@ public struct PrerequisiteChecker {
     }
 
     private static let dnsmasqNestConfig = "port=5354\\naddress=/.test/127.0.0.1\\nlisten-address=127.0.0.1\\n"
-    /// Keeps the first copy of the user's own config before Nest writes a minimal one.
-    private static let writeDnsmasqConfigCommand =
-        "cp -n \(dnsmasqConfigPath) \(dnsmasqConfigPath).nest-backup 2>/dev/null; printf '\(dnsmasqNestConfig)' > \(dnsmasqConfigPath)"
+    /// Replaces the config only once a copy exists. The date keeps each run's copy: a fixed name
+    /// would leave later changes without one.
+    public static let writeDnsmasqConfigCommand =
+        "{ [ ! -e \(dnsmasqConfigPath) ] || cp -p \(dnsmasqConfigPath) \"\(dnsmasqConfigPath).nest-backup-$(date +%Y%m%d-%H%M%S)\"; } && printf '\(dnsmasqNestConfig)' > \(dnsmasqConfigPath)"
 
     private static func resolverFixCommand(port: Int) -> String {
         "sudo mkdir -p /etc/resolver && sudo bash -c 'printf \"nameserver 127.0.0.1\\nport \(port)\\n\" > /etc/resolver/test'"
@@ -261,7 +264,7 @@ public struct PrerequisiteChecker {
                 category: .dns,
                 name: "dnsmasq",
                 passed: false,
-                detail: "dnsmasq is installed but not configured for .test domains. The fix keeps a copy of your current config at \(dnsmasqConfigPath).nest-backup.",
+                detail: "dnsmasq is installed but not configured for .test domains. The fix replaces dnsmasq.conf and keeps a dated copy beside it. If you have settings of your own there, put them back afterwards.",
                 fixHint: """
                 \(writeDnsmasqConfigCommand)
                 brew services restart dnsmasq

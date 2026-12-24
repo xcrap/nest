@@ -369,9 +369,12 @@ public enum CloudflareService {
     /// Makes sure every hostname has a proxied CNAME to this tunnel and returns the hostnames
     /// that could not be set up, with the reason. One listing covers hostnames that are
     /// already published; only the rest are looked up by name, a few at a time.
+    /// `alreadyServed` hostnames in another zone are skipped: a tunnel can serve several domains,
+    /// and Nest can neither read nor set up the DNS of one outside its zone.
     public static func ensureTunnelDNS(
         hostnames: [String],
         settings: CloudflareSettings,
+        alreadyServed: Set<String> = [],
         session: URLSession = defaultSession
     ) async throws -> [(hostname: String, reason: String)] {
         try requireAPI(settings)
@@ -388,7 +391,7 @@ public enum CloudflareService {
             if let issue = NestValidation.domainIssues(hostname, field: "Public hostname").first {
                 failures[hostname] = issue
             } else if let zone, let issue = zoneIssue(hostname: hostname, zone: zone) {
-                failures[hostname] = issue
+                if !alreadyServed.contains(hostname) { failures[hostname] = issue }
             } else {
                 candidates.append(hostname)
             }
@@ -446,7 +449,8 @@ public enum CloudflareService {
         try requireApproval(for: current, approvedPreview: approvedPreview)
 
         let failures = try await ensureTunnelDNS(
-            hostnames: routes.filter(\.active).map(\.publicHostname), settings: settings, session: session)
+            hostnames: routes.filter(\.active).map(\.publicHostname), settings: settings,
+            alreadyServed: current.remoteHostnames, session: session)
         let failureSummary = summarize(failures)
 
         do {

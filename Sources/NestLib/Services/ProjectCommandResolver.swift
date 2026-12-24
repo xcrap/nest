@@ -146,6 +146,11 @@ public enum ProjectCommandResolver {
         return true
     }
 
+    private static let shellWords: Set<String> = [
+        ".", "alias", "builtin", "case", "cd", "command", "eval", "exec", "export", "for", "function", "if", "noglob",
+        "repeat", "set", "setopt", "source", "trap", "typeset", "ulimit", "umask", "unset", "until", "while"
+    ]
+
     private static func parseCommand(_ command: String, assignmentsOnly: Bool = false) -> ParsedProjectCommand? {
         var tokens: [String] = []
         // Full command resolution still delegates expansions to zsh. For validation only,
@@ -228,6 +233,9 @@ public enum ProjectCommandResolver {
                 return nil
             }
 
+            // Groups, subshells and brace expansion.
+            if !assignmentsOnly && "(){}".contains(character) { return nil }
+
             if assignmentsOnly && ";&|<>\n".contains(character) { break }
             if character.unicodeScalars.allSatisfy(shellOnlyCharacters.contains) {
                 guard assignmentsOnly else { return nil }
@@ -273,6 +281,8 @@ public enum ProjectCommandResolver {
 
         let arguments = Array(tokens.dropFirst(argumentStartIndex))
         guard assignmentsOnly || !arguments.isEmpty else { return nil }
+        // There is no program by these names to launch; only a shell understands them.
+        if !assignmentsOnly, let first = arguments.first, shellWords.contains(first) { return nil }
 
         return ParsedProjectCommand(
             arguments: arguments,

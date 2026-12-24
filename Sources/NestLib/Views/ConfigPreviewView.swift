@@ -9,6 +9,12 @@ public struct ConfigPreviewView: View {
     @Environment(\.workspaceLayout) private var layout
     @State private var selectedConfig: ConfigFile = .caddyfile
     @State private var confirmDiscard = false
+    /// Set while asking whether a backup may replace unsaved edits.
+    @State private var backupToRestore: Backup?
+    /// The php.ini FrankenPHP reads, when it isn't the one shown.
+    @State private var loadedPHPIni: String?
+
+    private enum Backup { case previous, first }
 
     enum ConfigFile: String, CaseIterable, Identifiable {
         case caddyfile = "Caddyfile", cloudflared = "cloudflared", security = "security.conf"
@@ -56,9 +62,9 @@ public struct ConfigPreviewView: View {
                     let first = ConfigurationService.firstBackupPath(for: path)
                     let backups = [first, previous].filter { FileManager.default.fileExists(atPath: $0) }
                     if !selectedConfig.generated {
-                        Button("Restore Previous Version") { documents.restoreBackup(path: path) }
+                        Button("Restore Previous Version") { restore(.previous) }
                             .disabled(!backups.contains(previous))
-                        Button("Restore First Backup") { documents.restoreBackup(path: path, first: true) }
+                        Button("Restore First Backup") { restore(.first) }
                             .disabled(!backups.contains(first))
                     }
                     Button("Show Backups in Finder") {
@@ -87,6 +93,7 @@ public struct ConfigPreviewView: View {
                     .foregroundStyle(Color.workspaceSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            phpIniNotice
             if let error = documents.error(for: path) {
                 WorkspaceFormNotice(message: error, isError: true)
             }
@@ -98,13 +105,40 @@ public struct ConfigPreviewView: View {
         .padding(.horizontal, layout.inset)
         .padding(.top, layout.short ? 10 : 18)
         .padding(.bottom, layout.inset)
-        .task(id: path) {
-            if selectedConfig.generated { documents.discard(path: path) }
-            else { documents.load(path: path) }
+        .task(id: path) { showCurrentFile() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in showCurrentFile() }
+        .task(id: selectedConfig) {
+            guard selectedConfig == .php, AppSettings.reviewDirectory == nil else { return }
+            let binary = store.settings.runtimePaths.frankenphpBinary
+            let loaded = await BlockingWork.run { RuntimePaths.loadedPHPIniPath(frankenphpBinary: binary) }
+            if !Task.isCancelled { loadedPHPIni = loaded }
+        }
+        .alert("Replace unsaved changes?", isPresented: Binding(get: { backupToRestore != nil }, set: { if !$0 { backupToRestore = nil } }),
+               presenting: backupToRestore) { backup in
+            Button("Replace", role: .destructive) { documents.restoreBackup(path: path, first: backup == .first) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The backup replaces what you typed in the editor. The file itself changes only when you save.")
         }
         .alert("Discard unsaved changes?", isPresented: $confirmDiscard) {
             Button("Discard & Reload", role: .destructive) { documents.discard(path: path) }
             Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder private var phpIniNotice: some View {
+        if selectedConfig == .php, let loadedPHPIni, loadedPHPIni != path {
+            HStack(spacing: 12) {
+                WorkspaceFormNotice(message: "FrankenPHP doesn’t read this file. It now loads \(loadedPHPIni).", isError: false)
+                Button("Edit That File") {
+                    let previous = store.settings.runtimePaths
+                    store.settings.runtimePaths.phpIniPath = loadedPHPIni
+                    if !store.saveSettings() { store.settings.runtimePaths = previous }
+                }
+                .buttonStyle(WorkspaceButtonStyle())
+                .disabled(dirty || documents.busy)
+                .help(dirty ? "Save or discard your changes first." : "Use this path for php.ini from now on.")
+            }
         }
     }
 
@@ -124,6 +158,16 @@ public struct ConfigPreviewView: View {
             )
             .id(path) // Keep a separate undo history for each file.
         }
+    }
+
+    private func showCurrentFile() {
+        if selectedConfig.generated { documents.discard(path: path) }
+        else { documents.load(path: path) }
+    }
+
+    private func restore(_ backup: Backup) {
+        if dirty { backupToRestore = backup }
+        else { documents.restoreBackup(path: path, first: backup == .first) }
     }
 
     private func save() {

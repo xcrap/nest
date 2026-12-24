@@ -57,6 +57,24 @@ struct TestRunner {
         totalFailed += tunnels.failed
         print("  \(tunnels.passed) passed, \(tunnels.failed) failed\n")
 
+        print("Suite: Tunnel Safety")
+        let safety = await TunnelSafetyTests.runAll()
+        totalPassed += safety.passed
+        totalFailed += safety.failed
+        print("  \(safety.passed) passed, \(safety.failed) failed\n")
+
+        print("Suite: Data Safety")
+        let data = await DataSafetyTests.runAll()
+        totalPassed += data.passed
+        totalFailed += data.failed
+        print("  \(data.passed) passed, \(data.failed) failed\n")
+
+        print("Suite: Service Watch")
+        let services = await ServiceWatchTests.runAll()
+        totalPassed += services.passed
+        totalFailed += services.failed
+        print("  \(services.passed) passed, \(services.failed) failed\n")
+
         print("Suite: Process Controller")
         let controller = await ProcessControllerTests.runAll()
         totalPassed += controller.passed

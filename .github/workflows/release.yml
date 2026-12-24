@@ -7,6 +7,11 @@ on:
   # Manual runs exist only to re-run a release: pick its tag under "Use workflow from".
   # The first step refuses any other ref.
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild a version that is already live. Updates fail until the new signature is pushed."
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -60,6 +65,7 @@ jobs:
       - name: Refuse versions older than the live appcast
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
         run: |
           # Fail before publishing anything rather than after the release is public.
           LIVE=$(gh api "repos/$GITHUB_REPOSITORY/contents/appcast.xml?ref=main" -H "Accept: application/vnd.github.raw" \
@@ -67,6 +73,11 @@ jobs:
           NEWEST=$(printf '%s\n%s\n' "$LIVE" "$VERSION" | sort -V | tail -1)
           if [ "$NEWEST" != "$VERSION" ]; then
             echo "::error title=Older than the live release::appcast.xml on main already lists $LIVE; refusing to release $VERSION."
+            exit 1
+          fi
+          # Replacing a live ZIP breaks updates until the feed has the new signature.
+          if [ "$LIVE" = "$VERSION" ] && [ "$FORCE" != "true" ]; then
+            echo "::error title=Already live::appcast.xml on main already lists $VERSION. Bump the version, or run again with force to rebuild it."
             exit 1
           fi
           echo "Live appcast version: ${LIVE:-none}; releasing $VERSION"

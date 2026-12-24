@@ -136,8 +136,9 @@ public struct RuntimePathsView: View {
             let detectedPaths = await BlockingWork.run(qos: .userInitiated) { RuntimePaths.detectDefaults() }
             detecting = false
             guard draft.wrappedValue == previous else { return }
-            draft.wrappedValue = detectedPaths
-            feedback = "Detected"
+            let merged = previous.mergingDetected(detectedPaths)
+            draft.wrappedValue = merged
+            feedback = merged == detectedPaths ? "Detected" : "Detected • working paths of your own were kept"
         }
     }
 

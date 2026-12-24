@@ -28,6 +28,7 @@ extension Color {
     static let workspaceGreen = adaptive(0x11855d, 0x50d49a)
     static let workspaceOrange = adaptive(0xa85200, 0xffb35c)
     static let workspaceRed = adaptive(0xc42b1c, 0xff8a7d)
+    static let workspaceDanger = adaptive(0xc42b1c, 0xc93a2b)
     static let workspaceLine = Color.primary.opacity(0.10)
 
     private static func adaptive(_ light: Int, _ dark: Int) -> Color {
@@ -39,8 +40,22 @@ extension Color {
     }
 }
 
+/// Secondary text and icons in rows. A selected row is filled with the accent colour, where the
+/// usual grey can hardly be seen.
+struct WorkspaceRowSecondary: ShapeStyle {
+    func resolve(in environment: EnvironmentValues) -> Color {
+        environment.backgroundProminence == .increased ? .white.opacity(0.88) : .workspaceSecondary
+    }
+}
+
+extension ShapeStyle where Self == WorkspaceRowSecondary {
+    static var workspaceRowSecondary: WorkspaceRowSecondary { WorkspaceRowSecondary() }
+}
+
 struct WorkspaceButtonStyle: ButtonStyle {
     var primary = false
+    /// A main action that can't be taken back.
+    var destructive = false
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -49,8 +64,8 @@ struct WorkspaceButtonStyle: ButtonStyle {
             .lineLimit(1)
             .padding(.horizontal, 12)
             .frame(height: primary ? 35 : 31)
-            .foregroundStyle(primary ? Color.white : .primary)
-            .background(primary ? Color.workspaceBlue : Color.workspaceControl.opacity(0.62), in: .rect(cornerRadius: 9))
+            .foregroundStyle(primary || destructive ? Color.white : .primary)
+            .background(destructive ? Color.workspaceDanger : primary ? Color.workspaceBlue : Color.workspaceControl.opacity(0.62), in: .rect(cornerRadius: 9))
             .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(Color.workspaceLine) }
             .contentShape(.rect(cornerRadius: 9))
             .opacity(!enabled ? 0.48 : configuration.isPressed ? 0.7 : 1)
@@ -87,15 +102,18 @@ private struct WorkspaceSwitch: View {
     let isOn: Bool
     @Environment(\.isEnabled) private var enabled
     @Environment(\.controlSize) private var controlSize
+    @Environment(\.backgroundProminence) private var prominence
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let small = controlSize == .small || controlSize == .mini
+        // A selected row is as blue as the switch, so there the colours are swapped.
+        let selected = prominence == .increased
         Capsule()
-            .fill(isOn ? Color.workspaceBlue : Color.primary.opacity(0.16))
-            .overlay { Capsule().strokeBorder(Color.workspaceLine) }
+            .fill(isOn ? (selected ? Color.white : .workspaceBlue) : (selected ? Color.black.opacity(0.18) : .primary.opacity(0.16)))
+            .overlay { Capsule().strokeBorder(selected ? Color.white.opacity(0.85) : .workspaceLine) }
             .overlay(alignment: isOn ? .trailing : .leading) {
-                Circle().fill(.white)
+                Circle().fill(isOn && selected ? Color.workspaceBlue : .white)
                     .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
                     .padding(2)
             }
@@ -118,7 +136,7 @@ struct WorkspaceIconButton: View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 15))
-                .foregroundStyle(hovered ? Color.primary : .workspaceSecondary)
+                .foregroundStyle(hovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.workspaceRowSecondary))
                 .frame(width: 28, height: 28)
                 .background(Color.primary.opacity(hovered && enabled ? 0.07 : 0), in: .rect(cornerRadius: 7))
                 .contentShape(.rect)
@@ -137,7 +155,7 @@ struct WorkspaceMenu<Content: View>: View {
     var body: some View {
         Menu(content: content) {
             Image(systemName: "ellipsis").font(.system(size: 16, weight: .medium))
-                .foregroundStyle(Color.workspaceSecondary)
+                .foregroundStyle(.workspaceRowSecondary)
                 .frame(width: 27, height: 28)
                 .contentShape(.rect)
         }

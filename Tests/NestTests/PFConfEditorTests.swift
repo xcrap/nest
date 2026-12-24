@@ -74,6 +74,24 @@ enum PFConfEditorTests {
         check(!PFConfEditor.isEnabled(statusInfo: "Status: Disabled for 0 days 00:00:00           Debug: Urgent\n"),
               "a disabled PF is recognized")
         check(!PFConfEditor.isEnabled(statusInfo: ""), "unknown status is treated as disabled")
+
+        // Only Nest's anchor is loaded when the rules in use already consult it.
+        let nat = "nat-anchor \"com.apple/*\" all\nrdr-anchor \"app.nest\" all\nrdr-anchor \"com.apple/*\" all\n"
+        check(PFConfEditor.referencesAnchor(natRules: nat), "the anchor point in the active rules is found")
+        check(!PFConfEditor.referencesAnchor(natRules: nat.replacingOccurrences(of: "\"app.nest\"", with: "\"app.nest.other\"")), "a similar name is not Nest's anchor")
+        check(!PFConfEditor.referencesAnchor(natRules: nat.replacingOccurrences(of: "rdr-anchor \"app.nest\"", with: "nat-anchor \"app.nest\"")), "a different kind of anchor doesn't redirect")
+        check(!PFConfEditor.referencesAnchor(natRules: ""), "no rules, no anchor")
+
+        // One enable reference per restart, given back on uninstall.
+        check(PFConfEditor.enableToken(output: "No ALTQ support in kernel\npf enabled\nToken : 17835028163712\n") == "17835028163712", "the enable token is read")
+        check(PFConfEditor.enableToken(output: "pfctl: pf already enabled\n") == nil, "output without a token has none")
+        let reference = PFConfEditor.EnableReference(bootSession: "A-1", token: "42")
+        check(PFConfEditor.EnableReference(saved: reference.saved) == reference, "a saved reference is read back")
+        check(PFConfEditor.EnableReference(saved: "A-1 42; rm") == nil && PFConfEditor.EnableReference(saved: "") == nil, "a damaged reference is ignored")
+        check(!PFConfEditor.needsEnableReference(reference, bootSession: "A-1", isEnabled: true), "a repeated run takes no second reference")
+        check(PFConfEditor.needsEnableReference(reference, bootSession: "B-2", isEnabled: true), "a restart needs a new one")
+        check(PFConfEditor.needsEnableReference(nil, bootSession: "A-1", isEnabled: true), "PF turned on by another app is held too")
+        check(PFConfEditor.needsEnableReference(reference, bootSession: "A-1", isEnabled: false), "PF that was turned off is enabled again")
         return (passed, failed)
     }
 }

@@ -127,6 +127,9 @@ enum PrerequisiteCheckerTests {
             }
             let parsed = PrerequisiteChecker.parseDnsmasqConfiguration("address = /dev/test/127.0.0.1\n", includedFiles: { _ in [] })
             assert(parsed.resolvesTestDomains, "should accept multi-domain address lines with spacing")
+            let commented = PrerequisiteChecker.parseDnsmasqConfiguration("port=5354 # Nest\naddress=/.test/127.0.0.1\t# local\n # address=/x/1\n", includedFiles: { _ in [] })
+            assert(commented == .init(port: 5354, resolvesTestDomains: true), "a comment after a setting isn't part of its value")
+            assert(PrerequisiteChecker.parseDnsmasqConfiguration("address=/#/127.0.0.1\n", includedFiles: { _ in [] }).resolvesTestDomains, "the # wildcard isn't a comment")
         }
 
         // Test: the live dnsmasq query only passes on a loopback answer.

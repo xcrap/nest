@@ -306,6 +306,7 @@ public struct EnvironmentChecksView: View {
             EnvironmentCheckCache.checks = result.0
             EnvironmentCheckCache.helperStatus = result.1
             EnvironmentCheckCache.completedAt = Date()
+            processController.recheckPortRedirect()
             if recheckRequested {
                 recheckRequested = false
                 runChecks(force: true)
@@ -386,7 +387,7 @@ public struct EnvironmentChecksView: View {
     }
 
     private func startCloudflared() {
-        processController.applyTunnels(store: store, start: true)
+        processController.startCloudflared(store: store)
     }
 
 }

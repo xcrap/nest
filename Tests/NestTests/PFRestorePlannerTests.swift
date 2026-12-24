@@ -49,12 +49,15 @@ enum PFRestorePlannerTests {
         """
         let helperWired = stock.replacingOccurrences(of: "rdr-anchor \"com.apple/*\"",
             with: "# BEGIN NEST PF ANCHOR\nrdr-anchor \"app.nest\"\nload anchor \"app.nest\" from \"/etc/pf.anchors/app.nest\"\n# END NEST PF ANCHOR\nrdr-anchor \"com.apple/*\"")
-        let manualWired = stock + "rdr-anchor \"dev.nest.app\"\nload anchor \"dev.nest.app\" from \"/etc/pf.anchors/dev.nest.app\"\n"
+        let manualLines = "rdr-anchor \"dev.nest.app\"\nload anchor \"dev.nest.app\" from \"/etc/pf.anchors/dev.nest.app\"\n"
+        let manualWired = stock.replacingOccurrences(of: "rdr-anchor \"com.apple/*\"", with: manualLines + "rdr-anchor \"com.apple/*\"")
         let commented = stock + "# rdr-anchor \"dev.nest.app\"\n# load anchor \"dev.nest.app\" from \"/etc/pf.anchors/dev.nest.app\"\n"
         let everyAnchor: (String) -> Bool = { _ in true }
         assert(!PFRestorePlanner.pfConfLoadsNestAnchor(stock, anchorExists: everyAnchor), "the stock pf.conf does not load Nest's anchor")
         assert(PFRestorePlanner.pfConfLoadsNestAnchor(helperWired, anchorExists: everyAnchor), "the helper's managed block counts as wiring")
         assert(PFRestorePlanner.pfConfLoadsNestAnchor(manualWired, anchorExists: everyAnchor), "the manual development anchor counts as wiring")
+        assert(!PFRestorePlanner.pfConfLoadsNestAnchor(stock + manualLines, anchorExists: everyAnchor), "lines after the filter rules are rejected by pfctl")
+        assert(!PFRestorePlanner.pfConfLoadsNestAnchor(manualLines + stock, anchorExists: everyAnchor), "lines before scrub-anchor are rejected by pfctl")
         assert(!PFRestorePlanner.pfConfLoadsNestAnchor(commented, anchorExists: everyAnchor), "commented-out lines are not wiring")
         assert(!PFRestorePlanner.pfConfLoadsNestAnchor(helperWired, anchorExists: { _ in false }), "a missing anchor file cannot be loaded")
         assert(!PFRestorePlanner.pfConfLoadsNestAnchor(stock + "rdr-anchor \"app.nest\"\n", anchorExists: everyAnchor), "a declaration without its load line is not wiring")

@@ -9,23 +9,35 @@ public enum LocalRedirectProbe {
     /// while curl would try `::1` first and could reach another server listening on `[::]:443`.
     public static func isRedirectReachingCaddy() -> Bool {
         let https = SystemProcess.capture("/usr/bin/curl", arguments: [
-            "--silent", "--ipv4", "--insecure", "--output", "/dev/null",
+            "-q", "--silent", "--ipv4", "--noproxy", "*", "--insecure", "--output", "/dev/null",
             "--write-out", "%{http_code}", "--max-time", "2", "https://localhost:443/"
         ], timeout: 4)
         guard https.status == 0, https.output.trimmingCharacters(in: .whitespacesAndNewlines) == "204" else { return false }
 
         let http = SystemProcess.capture("/usr/bin/curl", arguments: [
-            "--silent", "--ipv4", "--output", "/dev/null", "--dump-header", "-", "--max-time", "2", "http://localhost:80/"
+            "-q", "--silent", "--ipv4", "--noproxy", "*", "--output", "/dev/null", "--dump-header", "-", "--max-time", "2", "http://localhost:80/"
         ], timeout: 4)
         guard http.status == 0 else { return false }
         return isCaddyResponse(headers: http.output)
     }
 
     /// Caddy binds its `localhost:2019` admin endpoint to 127.0.0.1, so ask there and never `::1`.
-    public static func isCaddyAdminReachable() -> Bool {
-        SystemProcess.capture("/usr/bin/curl", arguments: [
-            "--silent", "--fail", "--ipv4", "--max-time", "2", "--output", "/dev/null", "http://localhost:2019/config/"
-        ], timeout: 3).status == 0
+    public static func isCaddyAdminReachable() -> Bool { caddyAdminState() == true }
+
+    /// nil when a busy Mac gave no answer in time, which says nothing about whether Caddy runs.
+    public static func caddyAdminState() -> Bool? {
+        adminState(curlStatus: SystemProcess.capture("/usr/bin/curl", arguments: [
+            "-q", "--silent", "--fail", "--ipv4", "--noproxy", "*", "--max-time", "2", "--output", "/dev/null", "http://localhost:2019/config/"
+        ], timeout: 3).status)
+    }
+
+    /// 28 is curl's own timeout; 124 and negative values mean that curl was stopped or never ran.
+    public static func adminState(curlStatus: Int32) -> Bool? {
+        switch curlStatus {
+        case 0: return true
+        case 28, 124, ..<0: return nil
+        default: return false
+        }
     }
 
     public static func isCaddyResponse(headers: String) -> Bool {

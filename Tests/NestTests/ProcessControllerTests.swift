@@ -310,8 +310,7 @@ enum ProcessControllerTests {
             check(published.isEmpty, "the edit waits for the stop in progress")
             resumeStop?.resume()
             await waitFor { published.count == 1 && !controller.isServiceBusy("Cloudflared") }
-            // Automatic applies start the connector when a route is active, as they do after a stop.
-            check(published == ["edited:true"], "the edit made during the stop is published once it finishes")
+            check(published == ["edited:false"], "the edit made during the stop is published once it finishes, without undoing the stop")
             controller.markTunnelsPending(settings: tunnelSettings, routes: [active], sites: [], projects: [], automaticallyApply: true)
             await settle()
             check(published.count == 1, "an unchanged configuration is not published again")
@@ -533,12 +532,18 @@ enum ProcessControllerTests {
         hooks.brew = { _, _ in }
         hooks.isCaddyRunning = { false }
         hooks.isMariaDBRunning = { false }
+        hooks.isRedirectWorking = { true }
+        hooks.redirectRecheckDelay = .milliseconds(1)
+        hooks.startPollDelay = .milliseconds(1)
+        hooks.startSettleDelay = .milliseconds(1)
         hooks.stopConnector = { (CommandResult(status: 0, output: ""), false) }
         hooks.captureStatus = { _, _ in ServiceStatusSnapshot(frankenphp: false, mariadb: false, cloudflared: false) }
         hooks.removeLegacyAgents = {}
         hooks.repairPortRedirect = { _ in .notNeeded }
         hooks.flushDNSCache = {}
         hooks.projectLifecycle = { FakeJobs.inert() }
+        var tunnelState = TunnelState()
+        hooks.tunnelState = ({ tunnelState }, { tunnelState = $0 })
         hooks.routeRetryDelays = [.milliseconds(1), .milliseconds(1), .milliseconds(1)]
         return hooks
     }

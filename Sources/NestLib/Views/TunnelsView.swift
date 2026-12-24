@@ -53,6 +53,12 @@ public struct TunnelsView: View {
         }
     }
 
+    /// Whatever can change which turned-off sites Caddy serves.
+    private var unservedInput: [String] {
+        store.sites.filter { $0.status != .running }.map(\.domain)
+            + [processController.caddyApplyState.label, String(processController.frankenphpRunning)]
+    }
+
     private var activeCount: Int {
         store.tunnelRoutes.filter(\.active).count
     }
@@ -97,8 +103,10 @@ public struct TunnelsView: View {
                                     origin: origin(route),
                                     owner: owner(route),
                                     documentRoot: documentRoot(route),
-                                    turnedOffSite: renderer.turnedOffSite(for: route, sites: store.sites, projects: store.appProjects)?.name,
+                                    turnedOffSite: renderer.turnedOffSite(for: route, sites: store.sites, projects: store.appProjects,
+                                                                          unserved: processController.unservedDomains)?.name,
                                     health: processController.routeHealth[route.id],
+                                    connectorStopped: processController.hasServiceStatus && !processController.cloudflaredRunning,
                                     cloudflaredBusy: cloudflaredBusy,
                                     onSetActive: { setActive(route, $0) },
                                     onCheck: { processController.checkRoute(route) },
@@ -122,10 +130,12 @@ public struct TunnelsView: View {
             case .explain(let route): RouteExplanationView(hostname: route.publicHostname)
             }
         }
-        .task {
-            guard AppSettings.reviewDirectory == nil else { return }
+        .task(id: unservedInput) { await processController.refreshUnservedDomains(sites: store.sites) }
+        .task(id: processController.cloudflaredRunning) {
+            guard AppSettings.reviewDirectory == nil, processController.cloudflaredRunning else { return }
             for route in store.tunnelRoutes where route.active && processController.routeHealth[route.id] == nil {
-                processController.checkRoute(route)
+                // The connector may still be registering.
+                processController.checkRoute(route, retry: true)
             }
         }
         .alert(
@@ -187,11 +197,17 @@ public struct TunnelsView: View {
     private var tunnelStatus: some View {
         let api = store.settings.cloudflareSettings.hasAPIConfiguration
         let state = processController.tunnelApplyState
-        let note = state == .pending ? "Previous routes may still be live. Sync to apply saved changes."
+        let stale: Bool
+        switch state {
+        case .pending: stale = true
+        case .failed: stale = processController.hasUnpublishedRoutes
+        default: stale = processController.hasUnpublishedRoutes && !state.isBusy
+        }
+        let note = stale ? "Previous routes may still be live. Sync to apply saved changes."
             : api ? nil : "Changes apply to the local connector only."
         return WorkspaceStatus(state: state, note: note) {
             Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
-                processController.applyTunnels(store: store, push: api, start: activeCount > 0)
+                processController.syncTunnels(store: store)
             }
             .disabled(processController.isServiceBusy("Cloudflared") || store.tunnelConfigurationError != nil || AppSettings.reviewDirectory != nil)
         }
@@ -218,6 +234,7 @@ private struct TunnelRouteRow: View, Equatable {
     let documentRoot: String?
     let turnedOffSite: String?
     let health: RouteHealth?
+    let connectorStopped: Bool
     let cloudflaredBusy: Bool
     let onSetActive: (Bool) -> Void
     let onCheck: () -> Void
@@ -229,7 +246,8 @@ private struct TunnelRouteRow: View, Equatable {
 
     static func == (lhs: TunnelRouteRow, rhs: TunnelRouteRow) -> Bool {
         lhs.route == rhs.route && lhs.origin == rhs.origin && lhs.owner == rhs.owner
-            && lhs.documentRoot == rhs.documentRoot && lhs.turnedOffSite == rhs.turnedOffSite && lhs.health == rhs.health && lhs.cloudflaredBusy == rhs.cloudflaredBusy
+            && lhs.documentRoot == rhs.documentRoot && lhs.turnedOffSite == rhs.turnedOffSite && lhs.health == rhs.health
+            && lhs.connectorStopped == rhs.connectorStopped && lhs.cloudflaredBusy == rhs.cloudflaredBusy
     }
 
     var body: some View {
@@ -249,6 +267,8 @@ private struct TunnelRouteRow: View, Equatable {
                     } else if let health {
                         Text(health.label).font(.system(size: 12)).foregroundStyle(healthColor)
                             .lineLimit(2).help(health.label)
+                    } else if route.active && connectorStopped {
+                        Text("Tunnel is stopped").font(.system(size: 12)).foregroundStyle(Color.workspaceSecondary)
                     }
                 }
                 .help("\(owner)\n\(origin?.service ?? "Missing destination")\nHost \(origin?.httpHostHeader ?? route.localDomain)")

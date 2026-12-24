@@ -14,6 +14,11 @@ public struct ResolvedTunnelRoute: Equatable {
     }
 }
 
+extension TunnelRoute {
+    /// FrankenPHP listens on 8443, and macOS redirects 443 there.
+    var usesFrankenPHP: Bool { originPort <= 0 || originPort == 443 || originPort == 8443 }
+}
+
 public struct TunnelConfigRenderer {
     public let settings: CloudflareSettings
 
@@ -45,6 +50,9 @@ public struct TunnelConfigRenderer {
                                        httpHostHeader: host, noTLSVerify: true)
         case .app:
             let project = route.linkMode == .manual ? nil : projects.first { $0.id == route.linkedProjectID }
+            // The project's port may have changed since the route was saved, and another app may
+            // use the old one now.
+            if project == nil, route.linkMode != .manual, route.linkedProjectID?.isEmpty == false { return nil }
             let host = project?.hostname ?? route.localDomain
             let port = project?.port ?? route.originPort
             guard !host.isEmpty, port > 0 else { return nil }
@@ -55,9 +63,12 @@ public struct TunnelConfigRenderer {
 
     /// The turned-off site behind an enabled route. FrankenPHP answers a domain it does not serve
     /// with an empty HTTP 200, so a reachability check alone would report such a route as working.
-    public func turnedOffSite(for route: TunnelRoute, sites: [Site], projects: [AppProject]) -> Site? {
-        guard route.active, route.kind == .php,
+    /// `unserved` holds the domains Caddy was seen not to serve: a site that is off in Nest can
+    /// still come from an override, and one on another port doesn't go through FrankenPHP at all.
+    public func turnedOffSite(for route: TunnelRoute, sites: [Site], projects: [AppProject], unserved: Set<String>) -> Site? {
+        guard route.active, route.kind == .php, route.usesFrankenPHP,
               let host = destination(for: route, sites: sites, projects: projects)?.httpHostHeader,
+              unserved.contains(host),
               !projects.contains(where: { $0.localDomain == host }) else { return nil }
         let matches = sites.filter { $0.domain == host }
         return matches.contains { $0.status == .running } ? nil : matches.first
@@ -93,6 +104,13 @@ public struct TunnelConfigRenderer {
         }
 
         return issues
+    }
+
+    /// Recognizes a file written by a version of Nest that kept no record of its own output.
+    public static func isGenerated(_ text: String) -> Bool {
+        let route = #"  - hostname: .*\n    service: .*\n    originRequest:\n(      noTLSVerify: true\n)?      httpHostHeader: .*\n\n"#
+        let pattern = #"\Atunnel: .*\ncredentials-file: .*\n(protocol: http2\n)?\ningress:\n("# + route + #")*  - service: http_status:404\n?\z"#
+        return text.range(of: pattern, options: .regularExpression) != nil
     }
 
     public func render(

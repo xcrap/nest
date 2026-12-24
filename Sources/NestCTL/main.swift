@@ -49,8 +49,10 @@ struct NestCTL {
         case ("reload", _), ("start", "frankenphp"), ("render", "caddy"):
             storageError = store.caddyConfigurationError
         case ("preview-cloudflare", _), ("push-cloudflare", _),
-             ("start", "all"), ("start", "cloudflared"), ("render", "all"), ("render", "cloudflared"):
+             ("start", "cloudflared"), ("render", "all"), ("render", "cloudflared"):
             storageError = store.tunnelConfigurationError
+        case ("start", "all"):
+            storageError = hasTunnel(store) ? store.tunnelConfigurationError : store.caddyConfigurationError
         default:
             storageError = nil
         }
@@ -126,10 +128,16 @@ struct NestCTL {
         case "all":
             try await start("frankenphp", store: store)
             try await start("mariadb", store: store)
-            try await start("cloudflared", store: store)
+            if hasTunnel(store) { try await start("cloudflared", store: store) }
+            else { print("Skipped cloudflared: no tunnel is set up in Nest.") }
         default:
             throw CLIError.invalidTarget(target)
         }
+    }
+
+    @MainActor
+    private static func hasTunnel(_ store: SiteStore) -> Bool {
+        store.settings.cloudflareSettings.hasLocalConfiguration
     }
 
     @MainActor
@@ -138,10 +146,17 @@ struct NestCTL {
         case "frankenphp", "mariadb":
             try runBrew(.stop, service: target)
         case "cloudflared":
+            // Nest must not start it again on the next site or route edit.
+            var state = TunnelState.load()
+            state.heldStopped = true
+            state.save()
             let result = await Task.detached { LaunchAgentService.stop(label: ProcessController.cloudflaredLaunchAgentLabel) }.value
             guard result.status == 0 else { throw CLIError.requestFailed(result.output) }
         case "all":
-            for service in ["cloudflared", "frankenphp", "mariadb"] { try await stop(service) }
+            // An unused tunnel isn't one the user stopped.
+            let label = ProcessController.cloudflaredLaunchAgentLabel
+            let tunnelInUse = await Task.detached { LaunchAgentService.isRunning(label: label) || LaunchAgentService.isInstalled(label: label) }.value
+            for service in (tunnelInUse ? ["cloudflared"] : []) + ["frankenphp", "mariadb"] { try await stop(service) }
         default: throw CLIError.invalidTarget(target)
         }
         print("Stopped managed service: \(target). Externally managed processes are left running.")
@@ -240,6 +255,15 @@ struct NestCTL {
         let message = try await ConfigurationService.shared.applyTunnel(settings: settings, routes: store.tunnelRoutes,
             sites: store.sites, projects: store.appProjects, running: start || running, push: push,
             approvedPreview: preview)
+        var state = TunnelState.load()
+        if start { state.heldStopped = false }
+        // The token isn't loaded for a plain start, so ask whether there is anything to publish to.
+        let cloudflare = settings.cloudflareSettings
+        if push || cloudflare.accountId.isEmpty || cloudflare.zoneId.isEmpty || cloudflare.tunnelId.isEmpty {
+            state.publishedDigest = TunnelState.digest(settings: settings.cloudflareSettings, routes: store.tunnelRoutes,
+                                                       sites: store.sites, projects: store.appProjects)
+        }
+        state.save()
         print(message)
     }
 

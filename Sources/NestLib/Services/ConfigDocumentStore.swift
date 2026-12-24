@@ -35,10 +35,13 @@ public final class ConfigDocumentStore: ObservableObject {
 
     public func load(path: String, fallback: String = "") {
         if statusPath != path { clearStatus() }
-        guard drafts[path] == nil else { return }
+        // Unsaved text is never replaced. Anything else follows the file, which may have been
+        // edited elsewhere since it was last shown.
+        guard drafts[path]?.dirty != true, !busy else { return }
         do {
             let existed = FileManager.default.fileExists(atPath: path)
             let content = existed ? try String(contentsOfFile: path, encoding: .utf8) : fallback
+            if let shown = drafts[path], shown.baseline == content, shown.existed == existed { return }
             drafts[path] = Draft(content: content, baseline: content, existed: existed)
         } catch { report(error: error.localizedDescription, for: path) }
     }
@@ -54,6 +57,9 @@ public final class ConfigDocumentStore: ObservableObject {
     /// Loads a backup into the editor; nothing is written until the user saves.
     public func restoreBackup(path: String, first: Bool = false) {
         let backup = first ? ConfigurationService.firstBackupPath(for: path) : ConfigurationService.backupPath(for: path)
+        // The backup needs a draft to go into. If the file can't be read, `load` reports why.
+        load(path: path)
+        guard drafts[path] != nil else { return }
         do { edit(path: path, content: try String(contentsOfFile: backup, encoding: .utf8)) }
         catch { report(error: error.localizedDescription, for: path) }
     }

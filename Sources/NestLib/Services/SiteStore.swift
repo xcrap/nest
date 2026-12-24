@@ -83,6 +83,11 @@ public final class SiteStore: ObservableObject {
         StoreFile.allCases.lazy.compactMap { self.saveErrors[$0] }.first
     }
 
+    /// Files that did not exist when Nest started, unlike ones it could not read.
+    private var missingAtLoad: Set<StoreFile> = []
+    /// The last settings save stopped at the Keychain, before anything was written.
+    private var tokenSaveFailed = false
+
     public func saveError(_ file: StoreFile) -> String? {
         saveErrors[file]
     }
@@ -100,12 +105,15 @@ public final class SiteStore: ObservableObject {
     private func configurationError(for files: Set<StoreFile>) -> String? {
         let unreadable = StoreFile.allCases.filter { files.contains($0) && unreadableFiles.contains($0) }
         if !unreadable.isEmpty {
-            return "Cannot apply configuration: \(unreadable.map(\.fileName).joined(separator: ", ")) could not be read. Repair or remove the unreadable files and reopen Nest."
+            return "Cannot apply configuration: \(unreadable.map(\.fileName).joined(separator: ", ")) could not be read. \(recoveryAdvice(for: unreadable))"
         }
         if let file = StoreFile.allCases.first(where: { files.contains($0) && skippedRecords[$0] != nil }) {
             return "Some records in \(file.fileName) could not be read. Review them in Settings → Environment → Storage before applying."
         }
-        return StoreFile.allCases.filter { files.contains($0) }.compactMap { saveErrors[$0] }.first
+        // A refused Keychain leaves the settings in use exactly as they are on disk, and the token
+        // means nothing to Caddy, so sites keep applying.
+        let concerned = StoreFile.allCases.filter { files.contains($0) && !($0 == .settings && tokenSaveFailed && !files.contains(.tunnelRoutes)) }
+        return concerned.compactMap { saveErrors[$0] }.first
     }
 
     private enum StoreSource {
@@ -216,6 +224,7 @@ public final class SiteStore: ObservableObject {
         loadSites()
         loadProjects()
         loadTunnelRoutes()
+        backUpRoutesBeforeUnlinking()
         reconcileTunnelLinks()
         if runOneTimeMigrations && !readOnly {
             runOneTimeMindMigrationIfNeeded()
@@ -243,8 +252,13 @@ public final class SiteStore: ObservableObject {
     private func loadSites() {
         guard let result = loadStoredArray(Site.self, file: .sites) else { return }
         let (unique, changed) = Self.deduplicatingIDs(result.value, id: \.id)
-        sites = unique
-        if shouldRewriteAtLoad(result, idsChanged: changed) {
+        // Earlier versions accepted `~/www/shop`, which Caddy cannot serve.
+        sites = unique.map { site in
+            var site = site
+            site.rootPath = NestValidation.expandedPath(site.rootPath)
+            return site
+        }
+        if shouldRewriteAtLoad(result, idsChanged: changed || sites != unique) {
             saveSites()
         }
     }
@@ -337,9 +351,11 @@ public final class SiteStore: ObservableObject {
             }
         } catch {
             saveErrors[.settings] = error.localizedDescription
+            tokenSaveFailed = true
             recordPersistenceError(error.localizedDescription)
             return false
         }
+        tokenSaveFailed = false
         guard saveEncodable(candidate, file: .settings) else {
             // Put the previous token back so the Keychain matches the settings still in use.
             if let previousToken, previousToken != loadedToken {
@@ -370,6 +386,7 @@ public final class SiteStore: ObservableObject {
             } catch {
                 // The plaintext token stays on disk, so settings must not be saved until this works.
                 saveErrors[.settings] = error.localizedDescription
+                tokenSaveFailed = true
                 recordPersistenceError(error.localizedDescription)
             }
         } else {
@@ -388,6 +405,7 @@ public final class SiteStore: ObservableObject {
         do {
             return try Data(contentsOf: url(for: file))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            missingAtLoad.insert(file)
             return nil
         } catch {
             markUnreadable(file, reason: "Cannot read \(file.label): \(error.localizedDescription).", backup: false)
@@ -483,11 +501,19 @@ public final class SiteStore: ObservableObject {
         recordPersistenceError("\(count) \(file.label) record(s) could not be read and were skipped. \(backupMessage)")
     }
 
+    /// Storage can recover a list that has a backup. Settings, and files that couldn't be copied,
+    /// have to be repaired by hand.
+    private func recoveryAdvice(for files: [StoreFile]) -> String {
+        let byHand = files.filter { $0 == .settings || storageBackups[$0] == nil }
+        guard !byHand.isEmpty else { return "Recover \(files.count == 1 ? "it" : "them") in Settings → Environment → Storage." }
+        return "Repair \(byHand.map { url(for: $0).path }.joined(separator: " and ")), or move \(byHand.count == 1 ? "it" : "them") somewhere else, then reopen Nest."
+    }
+
     private func markUnreadable(_ file: StoreFile, reason: String, backup: Bool = true) {
         unreadableFiles.insert(file)
         if backup { damagedData[file] = try? Data(contentsOf: url(for: file)) }
         let backupMessage = backup ? " " + backupFile(url(for: file), suffix: "invalid") : ""
-        recordPersistenceError("\(reason)\(backupMessage) Nest will not overwrite \(file.fileName) until it is repaired or removed.")
+        recordPersistenceError("\(reason)\(backupMessage) Nest will not overwrite \(file.fileName) until it can be read again. \(recoveryAdvice(for: [file]))")
     }
 
     @discardableResult
@@ -498,7 +524,7 @@ public final class SiteStore: ObservableObject {
             return false
         }
         guard !unreadableFiles.contains(file) else {
-            let message = "Cannot save \(file.label): \(file.fileName) could not be read when Nest started, so it was not overwritten. Repair or remove \(url(for: file).path) and reopen Nest."
+            let message = "Cannot save \(file.label): \(file.fileName) could not be read when Nest started, so it was not overwritten. \(recoveryAdvice(for: [file]))"
             saveErrors[file] = message
             recordPersistenceError(message)
             return false
@@ -681,7 +707,7 @@ public final class SiteStore: ObservableObject {
         var updated = site
         updated.name = NestValidation.normalizedName(site.name)
         updated.domain = NestValidation.normalizedDomain(site.domain, defaultTLD: "test")
-        updated.rootPath = site.rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.rootPath = NestValidation.expandedPath(site.rootPath)
         updated.documentRoot = NestValidation.normalizedRelativePath(site.documentRoot)
         return updated
     }
@@ -691,7 +717,7 @@ public final class SiteStore: ObservableObject {
         updated.name = NestValidation.normalizedName(project.name)
         updated.hostname = NestValidation.normalizedDomain(project.hostname)
         updated.localDomain = NestValidation.normalizedLocalDomain(project.localDomain)
-        updated.directory = project.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.directory = NestValidation.expandedPath(project.directory)
         updated.command = project.command.trimmingCharacters(in: .whitespacesAndNewlines)
         return updated
     }
@@ -756,7 +782,7 @@ public final class SiteStore: ObservableObject {
         let site = Site(
             name: NestValidation.normalizedName(name),
             domain: NestValidation.normalizedDomain(domain, defaultTLD: "test"),
-            rootPath: rootPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            rootPath: NestValidation.expandedPath(rootPath),
             documentRoot: NestValidation.normalizedRelativePath(documentRoot)
         )
         guard commitSites(sites + [site]) else { return site }
@@ -837,7 +863,7 @@ public final class SiteStore: ObservableObject {
                               taken: Set(appProjects.map(\.sanitizedID)), key: AppProject.sanitizedID),
             name: NestValidation.normalizedName(name),
             hostname: NestValidation.normalizedDomain(hostname),
-            directory: directory.trimmingCharacters(in: .whitespacesAndNewlines),
+            directory: NestValidation.expandedPath(directory),
             port: port,
             command: command.trimmingCharacters(in: .whitespacesAndNewlines),
             localDomain: NestValidation.normalizedLocalDomain(localDomain)
@@ -1087,12 +1113,13 @@ public final class SiteStore: ObservableObject {
                 continue
             }
 
-            let docRoot = Site.inferDocumentRoot(rootPath: entry.rootPath, specified: entry.documentRoot)
+            let rootPath = NestValidation.expandedPath(entry.rootPath)
+            let docRoot = Site.inferDocumentRoot(rootPath: rootPath, specified: entry.documentRoot)
 
             let site = Site(
                 name: NestValidation.normalizedName(name),
                 domain: domain,
-                rootPath: entry.rootPath.trimmingCharacters(in: .whitespacesAndNewlines),
+                rootPath: rootPath,
                 documentRoot: NestValidation.normalizedRelativePath(docRoot)
             )
             // A site Caddy cannot serve (relative root, `../` document root…) is skipped, like
@@ -1168,6 +1195,17 @@ public final class SiteStore: ObservableObject {
         if readOnly || saveEncodable(linked, file: .tunnelRoutes) { tunnelRoutes = linked }
     }
 
+    /// Links that no longer lead anywhere at launch mean the other file was changed outside Nest.
+    /// Unlinking turns those routes off, so keep the version that still has the links.
+    private func backUpRoutesBeforeUnlinking() {
+        guard !readOnly else { return }
+        let linked = resolvedLinks(tunnelRoutes, sites: sites, projects: appProjects)
+        let lost = zip(tunnelRoutes, linked).filter { $0.0.active && !$0.1.active }.count
+        guard lost > 0 else { return }
+        let backupMessage = backupFile(url(for: .tunnelRoutes), suffix: "before-unlinking")
+        recordPersistenceError("\(lost) tunnel route(s) pointed to a site or project that is no longer saved and were turned off. \(backupMessage)")
+    }
+
     private func resolvedLinks(_ routes: [TunnelRoute], sites: [Site], projects: [AppProject]) -> [TunnelRoute] {
         guard protectedFiles.isDisjoint(with: [.sites, .projects, .tunnelRoutes]) else { return routes }
         return routes.map { original in
@@ -1177,14 +1215,15 @@ public final class SiteStore: ObservableObject {
                 route.linkedProjectID = nil
             } else if route.kind == .php {
                 if let domain = route.linkedSiteDomain {
-                    if !sites.contains(where: { $0.domain == domain }) { return route.disconnected() }
+                    // A file that was missing at launch may be put back; deleting a site unlinks its own routes.
+                    if !sites.contains(where: { $0.domain == domain }) { return missingAtLoad.contains(.sites) ? route : route.disconnected() }
                 } else if route.linkMode == .automatic {
                     route.linkedSiteDomain = sites.first { $0.domain == route.localDomain }
                         .map(\.domain) ?? sites.first { $0.domain == "\(route.localDomain).test" }?.domain
                 } else { return route.disconnected() }
             } else {
                 if let id = route.linkedProjectID {
-                    if !projects.contains(where: { $0.id == id }) { return route.disconnected() }
+                    if !projects.contains(where: { $0.id == id }) { return missingAtLoad.contains(.projects) ? route : route.disconnected() }
                 } else if route.linkMode == .automatic {
                     route.linkedProjectID = projects.first {
                         $0.hostname == route.localDomain || $0.hostname == route.publicHostname

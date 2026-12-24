@@ -76,7 +76,7 @@ public enum ParkedFolderScanner {
     }
 
     private static func projectFolders(in directory: URL) -> [URL] {
-        if looksLikeProject(directory) {
+        if looksLikeProject(directory), !holdsProjects(directory) {
             return [directory]
         }
 
@@ -90,6 +90,22 @@ public enum ParkedFolderScanner {
         return children.filter { child in
             (try? child.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
                 && looksLikeProject(child)
+        }
+    }
+
+    /// A folder of projects often has a landing page or shared `web` folder of its own. One of
+    /// its folders being unmistakably a project settles it; an `index.php` alone doesn't, since
+    /// WordPress has one in most of its own folders.
+    private static func holdsProjects(_ directory: URL) -> Bool {
+        let fm = FileManager.default
+        func contains(_ folder: URL, _ names: [String]) -> Bool {
+            names.contains { fm.fileExists(atPath: folder.appendingPathComponent($0).path) }
+        }
+        guard !contains(directory, ["composer.json", "artisan", "wp-load.php"]) else { return false }
+        let children = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return children.contains { child in
+            !["public", "web", "vendor", "node_modules"].contains(child.lastPathComponent)
+                && contains(child, ["composer.json", "artisan", "wp-load.php", "public/index.php", "web/index.php"])
         }
     }
 

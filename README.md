@@ -26,10 +26,11 @@ brew install mariadb
 brew install dnsmasq
 ```
 
-Configure dnsmasq for `.test` domains:
+Configure dnsmasq for `.test` domains. This replaces `dnsmasq.conf`; it keeps a dated copy first, so put any settings of your own back afterwards:
 
 ```bash
-printf 'port=5354\naddress=/.test/127.0.0.1\nlisten-address=127.0.0.1\n' > /opt/homebrew/etc/dnsmasq.conf
+{ [ ! -e /opt/homebrew/etc/dnsmasq.conf ] || cp -p /opt/homebrew/etc/dnsmasq.conf "/opt/homebrew/etc/dnsmasq.conf.nest-backup-$(date +%Y%m%d-%H%M%S)"; } &&
+  printf 'port=5354\naddress=/.test/127.0.0.1\nlisten-address=127.0.0.1\n' > /opt/homebrew/etc/dnsmasq.conf
 brew services start dnsmasq
 ```
 
@@ -49,14 +50,14 @@ Set up PF port redirect (so `.test` domains work on ports 80/443):
   sudo bash -c 'printf "rdr pass on lo0 inet proto tcp from any to any port 80 -> 127.0.0.1 port 8080\nrdr pass on lo0 inet proto tcp from any to any port 443 -> 127.0.0.1 port 8443\n" > /etc/pf.anchors/dev.nest.app'
   ```
 
-  Add these lines to `/etc/pf.conf` (before any existing anchor lines):
+  Add these lines to `/etc/pf.conf`, directly above the line `rdr-anchor "com.apple/*"` (`pfctl` rejects the file if they come before `scrub-anchor` or after the filter anchors):
 
   ```
   rdr-anchor "dev.nest.app"
   load anchor "dev.nest.app" from "/etc/pf.anchors/dev.nest.app"
   ```
 
-  Then reload: `sudo pfctl -f /etc/pf.conf`
+  Then reload and turn PF on: `sudo pfctl -ef /etc/pf.conf`
 
 Trust the local CA certificate (after starting FrankenPHP once):
 
@@ -71,7 +72,7 @@ The app's **Environment** screen verifies all prerequisites with copy-pasteable 
 
 1. Complete the prerequisites above.
 2. Open `Nest.app` (or `make dev` for development).
-3. Go to **Settings → Paths** and click **Auto-Detect** (or configure paths manually), then **Save**.
+3. Go to **Settings → Paths** and click **Auto-Detect** (or configure paths manually), then **Save**. Auto-Detect keeps paths of your own that work.
 4. Add sites in the **Sites** screen.
 5. Start FrankenPHP and MariaDB from the sidebar controls.
 6. Open `https://your-site.test`.
@@ -100,7 +101,7 @@ All service config files live in their Homebrew default locations:
 - `/opt/homebrew/etc/Caddyfile` — FrankenPHP/Caddy config
 - `/opt/homebrew/etc/security.conf` — security headers
 - `/opt/homebrew/etc/snippets/` — Caddy snippets
-- `/opt/homebrew/etc/php.ini` — PHP configuration
+- `php.ini` — PHP configuration. Homebrew keeps it in a versioned folder such as `/opt/homebrew/etc/php/8.5-zts/`. If a PHP update moves it, **Settings → Config** says so and offers the file FrankenPHP now reads
 - `/opt/homebrew/etc/my.cnf` — MariaDB configuration
 - `/opt/homebrew/etc/dnsmasq.conf` — DNS resolver config
 
@@ -137,6 +138,8 @@ git push origin vx.y.z    # triggers GitHub release
 gh run list --limit 1     # verify release workflow status
 ```
 
+The release workflow refuses to run again for a version that is already live, because replacing its download breaks updates until the feed is signed again. To rebuild it anyway, start the workflow by hand with **force**.
+
 ## Notes
 
 - All runtimes are installed and managed via Homebrew — Nest does not install anything.
@@ -147,7 +150,7 @@ gh run list --limit 1     # verify release workflow status
 
 **Cmd+B** hides or shows the sidebar. **Cmd+1** through **Cmd+6** switch between Sites, Projects, Tunnels, DNS, Logs and Settings. Use the sun or moon beside Settings to switch appearance. Choose **Settings → Appearance → Follow System** to follow macOS again.
 
-Press **Cmd+F** to search Sites, Projects, Tunnels or DNS. Projects can be filtered by running state, Tunnels by enabled state and DNS by proxy status. Use the menu at the end of a row for more actions. The sidebar service controls show running state and let you start and stop each service. Select the warning icon for error details.
+Press **Cmd+F** to search Sites, Projects, Tunnels or DNS, or to find text in a log or configuration file after clicking in it. Projects can be filtered by running state, Tunnels by enabled state and DNS by proxy status. Use the menu at the end of a row for more actions. The sidebar service controls show running state and let you start and stop each service. Select the warning icon for error details.
 
 ### Local routing
 
@@ -172,7 +175,9 @@ nestctl --dev explain app.example.com
 
 ### Publishing tunnels
 
-**Tunnels** displays the service URL, effective port, owner and Host header used for ingress. Linked projects follow port changes. A **Manual** origin stays independent even if a project has the same hostname. Deleting a site or project disables and disconnects its linked routes. Previous public routes can remain live until sync succeeds.
+**Tunnels** displays the service URL, effective port, owner and Host header used for ingress. Linked projects follow port changes. A **Manual** origin stays independent even if a project has the same hostname. Deleting a site or project disables and disconnects its linked routes. Previous public routes can remain live until sync succeeds. If `sites.json` or `projects.json` is missing when Nest opens, linked routes stay as they are so you can put the file back.
+
+If cloudflared already has a config file that Nest did not write, Nest lists its hostnames and asks before replacing it. A copy stays in `.nest-backups`. After you stop the tunnel, saving routes does not start it again.
 
 1. Choose **Preview Sync** in Tunnels or Settings → Cloudflare to compare saved routes with the remote tunnel. Preview reads the current rules without starting the connector or changing DNS.
 2. Check additions, destination changes, removals, rule order and the default response. **Import** saves supported remote routes as manual origins and opens a fresh comparison. Rules that Nest cannot reproduce are flagged.
@@ -194,9 +199,9 @@ Opening Tunnels and successful publication check public HTTPS reachability. Use 
 
 ## Configuration Safety
 
-**Settings → Config** displays generated Caddyfile and cloudflared YAML as read-only. Use site/route records to change generated routing. Add custom Caddy configuration in **Overrides** (`overrides/custom.caddy`), or edit `security.conf` and `php-app`; these files are preserved during regeneration.
+**Settings → Config** displays generated Caddyfile and cloudflared YAML as read-only. Use site/route records to change generated routing. If the Caddyfile was edited by hand, Nest keeps a copy of those edits in `.nest-backups` before writing its own and tells you where. Add custom Caddy configuration in **Overrides** (`overrides/custom.caddy`), or edit `security.conf` and `php-app`; these files are preserved during regeneration.
 
-Editor drafts survive tab and section changes. Quit asks before discarding unsaved drafts. The editor detects external file changes, reports write failures, and offers **Recovery → Restore Previous Version** or **Discard & Reload**. Nest validates Caddy support files in an isolated directory before saving and reloading, including when the source folders are symbolic links. It checks PHP directives even when no PHP site is enabled. PHP and MariaDB configuration saves require a service restart to take effect.
+Editor drafts survive tab and section changes. Quit asks before discarding unsaved drafts. The editor detects external file changes, reports write failures, and offers **Recovery → Restore Previous Version**, **Restore First Backup** or **Discard & Reload**. Restoring asks before it replaces unsaved edits. Nest validates Caddy support files in an isolated directory before saving and reloading, including when the source folders are symbolic links. It checks PHP directives even when no PHP site is enabled. PHP and MariaDB configuration saves require a service restart to take effect.
 
 Before replacing a file, Nest saves its previous contents in a `.nest-backups` directory one level above the file's parent. Backups are kept outside Caddy import globs. Nest checks the editor baseline again after validation. If applying changes fails, Nest restores the previous file unless it detects a newer edit. After a failed connector restart, Nest restores the prior launch definition and attempts to restart it only if it was previously running. If Cloudflare rejects a publication, the local configuration and any DNS records already created may remain in place. Review the error and preview again before retrying.
 

@@ -34,6 +34,16 @@ enum ProjectCommandResolverTests {
             assert(spec.environmentOverrides.isEmpty, "shell fallback should not parse env overrides")
         }
 
+        // Test: shell keywords, groups and brace expansion need a shell too.
+        do {
+            for command in ["exec node server.js", "source .env", "cd api", "(cd api)", "{ node server.js }", "node {a,b}.js", "PORT=3999 exec node server.js"] {
+                let spec = ProjectCommandResolver.resolve(command: command, directory: "/tmp/missing", port: 3999)
+                assert(spec.programArguments == ["/bin/zsh", "-c", command], "should run in a shell: \(command)")
+            }
+            let quoted = ProjectCommandResolver.resolve(command: "node '{a}' \"(b)\"", directory: "/tmp/missing", port: 3999)
+            assert(quoted.programArguments == ["/usr/bin/env", "node", "{a}", "(b)"], "quoted braces stay literal")
+        }
+
         // Test: expansions inside double quotes need a shell.
         do {
             for command in ["bun run dev --port \"$PORT\"", "node \"$(pwd)/server.js\"", "node `which app`"] {

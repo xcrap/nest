@@ -105,7 +105,7 @@ public struct RuntimePaths: Codable, Equatable, Sendable {
                 paths.frankenphpLog = !fm.fileExists(atPath: brewFPLog) && fm.fileExists(atPath: caddyLog) ? caddyLog : brewFPLog
             }
             if current.mariadbLog.isEmpty {
-                paths.mariadbLog = "\(brewPrefix)/var/mysql/\(Host.current().localizedName ?? "localhost").err"
+                paths.mariadbLog = defaultMariaDBLog(dataDirectory: "\(brewPrefix)/var/mysql")
             }
             if current.cloudflaredLog.isEmpty {
                 paths.cloudflaredLog = defaultCloudflaredLog
@@ -127,6 +127,30 @@ public struct RuntimePaths: Codable, Equatable, Sendable {
         (AppSettings.nestLogsDirectory as NSString).appendingPathComponent("cloudflared.log")
     }
 
+    /// MariaDB names its log after the system host name, not the name shown in Sharing settings.
+    /// An existing log wins: the Mac may have been renamed since, and the newest one is in use.
+    public static func defaultMariaDBLog(dataDirectory: String, hostName: String? = nil) -> String {
+        let fm = FileManager.default
+        let logs = ((try? fm.contentsOfDirectory(atPath: dataDirectory)) ?? [])
+            .filter { $0.hasSuffix(".err") }
+            .map { (dataDirectory as NSString).appendingPathComponent($0) }
+        func modified(_ path: String) -> Date {
+            (try? fm.attributesOfItem(atPath: path)[.modificationDate] as? Date) ?? .distantPast
+        }
+        if let newest = logs.max(by: { modified($0) < modified($1) }) { return newest }
+        var buffer = [CChar](repeating: 0, count: 256)
+        let host = hostName ?? (gethostname(&buffer, buffer.count - 1) == 0 ? String(cString: buffer) : "")
+        return (dataDirectory as NSString).appendingPathComponent("\(host.isEmpty ? "localhost" : host).err")
+    }
+
+    /// The php.ini FrankenPHP reads now. A Homebrew update can move it to a new version's folder,
+    /// leaving the saved path pointing at a file nothing reads. Runs FrankenPHP; call it off the main thread.
+    public static func loadedPHPIniPath(frankenphpBinary: String) -> String? {
+        guard FileManager.default.isExecutableFile(atPath: frankenphpBinary) else { return nil }
+        let path = detectPHPIniPath(frankenphpBinary: frankenphpBinary)
+        return path.isEmpty ? nil : path
+    }
+
     private static func detectPHPIniPath(frankenphpBinary: String) -> String {
         let result = SystemProcess.capture(
             frankenphpBinary,
@@ -141,6 +165,21 @@ public struct RuntimePaths: Codable, Equatable, Sendable {
             .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
         guard candidate.hasPrefix("/"), FileManager.default.fileExists(atPath: candidate) else { return "" }
         return candidate
+    }
+
+    /// Auto-Detect fills gaps and repairs paths that lead nowhere. A working path that differs was
+    /// chosen by the user and stays. php.ini is the exception: FrankenPHP alone decides which it reads.
+    public func mergingDetected(_ detected: RuntimePaths) -> RuntimePaths {
+        var merged = self
+        let fields: [WritableKeyPath<RuntimePaths, String>] = [
+            \.frankenphpBinary, \.mariadbServer, \.mariadbClient, \.mysqldump, \.cloudflaredBinary,
+            \.frankenphpLog, \.mariadbLog, \.cloudflaredLog
+        ]
+        for field in fields where !detected[keyPath: field].isEmpty {
+            if !FileManager.default.fileExists(atPath: merged[keyPath: field]) { merged[keyPath: field] = detected[keyPath: field] }
+        }
+        if !detected.phpIniPath.isEmpty { merged.phpIniPath = detected.phpIniPath }
+        return merged
     }
 
     public var hasMissingValues: Bool {

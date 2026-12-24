@@ -14,6 +14,8 @@ public struct DNSView: View {
     @State private var isMutating = false
     @State private var loadError: String?
     @State private var errorMessage: String?
+    /// The form that is still open for the record being added; nil once it is cancelled.
+    @State private var addRequest: UUID?
     @State private var showAddSheet = false
     @State private var newSubdomain = ""
     @State private var addError: String?
@@ -84,6 +86,7 @@ public struct DNSView: View {
                     showAddSheet = false
                     newSubdomain = ""
                     addError = nil
+                    addRequest = nil
                 },
                 onSave: { createRecord() }
             )
@@ -215,6 +218,8 @@ public struct DNSView: View {
 
         isMutating = true
         addError = nil
+        let request = UUID()
+        addRequest = request
         Task {
             defer { isMutating = false }
             do {
@@ -222,11 +227,14 @@ public struct DNSView: View {
                     subdomain: subdomain,
                     settings: store.settings.cloudflareSettings
                 )
-                showAddSheet = false
-                newSubdomain = ""
+                // After a cancel, a form that is open now belongs to another record.
+                if addRequest == request {
+                    showAddSheet = false
+                    newSubdomain = ""
+                }
                 reload()
             } catch {
-                addError = error.localizedDescription
+                if addRequest == request { addError = error.localizedDescription }
             }
         }
     }

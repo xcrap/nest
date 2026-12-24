@@ -27,6 +27,8 @@ struct NestApp: App {
                 CheckForUpdatesButton(appDelegate: appDelegate)
             }
             SectionCommands()
+            // Edit → Find, for the log and config editors. ⌘F still goes to a section's own search field.
+            TextEditingCommands()
         }
 
         Settings {
@@ -76,6 +78,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableOb
     private var reviewObservation: AnyCancellable?
     private var didReconcileNetwork = false
     private var didFinishSetup = false
+    private var redirectWatch: Task<Void, Never>?
 
     /// Runs the PF/DNS check once per launch; it must not repeat (a broken redirect can
     /// trigger an administrator prompt).
@@ -85,6 +88,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableOb
         DispatchQueue.main.async { [weak self] in
             self?.processController.reconcileSystemNetworkState()
         }
+        guard AppSettings.reviewDirectory == nil else { return }
+        redirectWatch = Task { [processController] in await processController.watchPortRedirect() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -111,9 +116,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableOb
         }
         setupStatusBar()
         reviewObservation = processController.$tunnelReview.compactMap { $0?.id }
+            .merge(with: processController.$tunnelConflict.compactMap { $0?.id })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] id in
-                guard let self, self.processController.tunnelReview?.id == id,
+                guard let self, [self.processController.tunnelReview?.id, self.processController.tunnelConflict?.id].contains(id),
                       !NSApp.windows.contains(where: { $0.title == "Nest" && $0.isVisible && !$0.isMiniaturized })
                 else { return }
                 self.showMainWindow()
@@ -259,7 +265,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableOb
             menu.addItem(stopAll)
         }
         if !phpRunning || !dbRunning || !cloudflaredRunning {
-            let startAll = NSMenuItem(title: "Start All Services", action: #selector(startAllServices), keyEquivalent: "")
+            let startable = startableServices
+            let canStart = startable.frankenphp || startable.cloudflared || startable.mariadb
+            let startAll = NSMenuItem(title: "Start All Services", action: canStart ? #selector(startAllServices) : nil, keyEquivalent: "")
             startAll.target = self
             menu.addItem(startAll)
         }
@@ -316,21 +324,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableOb
 
     @objc func stopAllServices() {
         processController.stopFrankenPHP()
-        processController.stopCloudflared()
+        // Stopping a tunnel keeps it stopped through later edits, so don't do that to an unused one.
+        if processController.cloudflaredRunning || processController.isServiceBusy("Cloudflared") { processController.stopCloudflared() }
         processController.stopMariaDB()
+    }
+
+    /// Stopped services that have what they need to start.
+    private var startableServices: (frankenphp: Bool, cloudflared: Bool, mariadb: Bool) {
+        let pc = processController
+        let paths = store.settings.runtimePaths
+        return (!pc.frankenphpRunning && !paths.frankenphpBinary.isEmpty,
+                !pc.cloudflaredRunning && !paths.cloudflaredBinary.isEmpty && store.settings.cloudflareSettings.hasLocalConfiguration,
+                !pc.mariadbRunning && !paths.mariadbServer.isEmpty)
     }
 
     @objc func startAllServices() {
         let pc = processController
-        let paths = store.settings.runtimePaths
-        if !pc.frankenphpRunning && !paths.frankenphpBinary.isEmpty {
+        let startable = startableServices
+        if startable.frankenphp {
             pc.startFrankenPHP(store: store)
         }
-        if !pc.cloudflaredRunning && !paths.cloudflaredBinary.isEmpty && store.settings.cloudflareSettings.hasLocalConfiguration {
-            pc.applyTunnels(store: store, start: true)
+        if startable.cloudflared {
+            pc.startCloudflared(store: store)
         }
-        if !pc.mariadbRunning && !paths.mariadbServer.isEmpty {
-            pc.startMariaDB(serverBinary: paths.mariadbServer)
+        if startable.mariadb {
+            pc.startMariaDB(serverBinary: store.settings.runtimePaths.mariadbServer)
         }
     }
 
@@ -354,7 +372,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableOb
         if processController.cloudflaredRunning {
             processController.stopCloudflared()
         } else {
-            processController.applyTunnels(store: store, start: true)
+            processController.startCloudflared(store: store)
         }
     }
 

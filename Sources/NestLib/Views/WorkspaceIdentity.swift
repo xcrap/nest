@@ -31,6 +31,7 @@ struct WorkspaceIdentity: View {
     var pinned = false
     var togglePin: (() -> Void)?
     @State private var hovered = false
+    @Environment(\.backgroundProminence) private var prominence
     @FocusState private var pinFocused: Bool
 
     var body: some View {
@@ -49,14 +50,14 @@ struct WorkspaceIdentity: View {
                         }
                         .accessibilityLabel(pinned ? "Unpin \(name)" : "Pin \(name)")
                         .buttonStyle(.plain)
-                        .foregroundStyle(pinned ? Color.workspaceAccent : .workspaceSecondary)
+                        .foregroundStyle(pinned && prominence != .increased ? AnyShapeStyle(Color.workspaceAccent) : AnyShapeStyle(.workspaceRowSecondary))
                         .focused($pinFocused)
                         .opacity(pinned || hovered || pinFocused ? 1 : 0)
                     }
                 }
                 if let subtitle {
                     Text(subtitle)
-                        .font(.system(size: 12)).foregroundStyle(Color.workspaceSecondary)
+                        .font(.system(size: 12)).foregroundStyle(.workspaceRowSecondary)
                         .lineLimit(1).truncationMode(.middle).help(path ?? subtitle)
                 }
             }
@@ -79,7 +80,7 @@ struct WorkspaceFolder: View {
     var body: some View {
         Text(Self.label(for: path))
             .font(.system(size: 13))
-            .foregroundStyle(Color.workspaceSecondary)
+            .foregroundStyle(.workspaceRowSecondary)
             .lineLimit(1).truncationMode(.middle)
             .frame(maxWidth: .infinity, alignment: .leading)
             .help(path).accessibilityLabel(path)
@@ -127,15 +128,16 @@ struct WorkspaceLink: View {
     let domain: String
     let action: () -> Void
     @State private var hovered = false
+    @Environment(\.backgroundProminence) private var prominence
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Text(domain).lineLimit(1).truncationMode(.middle)
-                Image(systemName: "arrow.up.right").font(.system(size: 11)).foregroundStyle(Color.workspaceSecondary)
+                Image(systemName: "arrow.up.right").font(.system(size: 11)).foregroundStyle(.workspaceRowSecondary)
             }
             .font(.system(size: 13))
-            .foregroundStyle(hovered ? Color.workspaceAccent : .primary)
+            .foregroundStyle(hovered && prominence != .increased ? Color.workspaceAccent : .primary)
             .padding(.vertical, 3)
             .contentShape(.rect)
         }

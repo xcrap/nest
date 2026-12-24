@@ -127,9 +127,13 @@ enum TunnelConfigRendererTests {
                 TunnelRoute(kind: kind, subdomain: "shop", publicDomain: "example.org", localDomain: "shop.test", originPort: 443,
                             active: active, linkedSiteDomain: mode == .manual ? nil : "shop.test", linkMode: mode)
             }
-            func off(_ route: TunnelRoute, _ sites: [Site], projects: [AppProject] = []) -> String? {
-                renderer.turnedOffSite(for: route, sites: sites, projects: projects)?.name
+            func off(_ route: TunnelRoute, _ sites: [Site], projects: [AppProject] = [], unserved: Set<String> = ["shop.test"]) -> String? {
+                renderer.turnedOffSite(for: route, sites: sites, projects: projects, unserved: unserved)?.name
             }
+            assert(off(route(), [site("Shop", .stopped)], unserved: []) == nil, "a site Caddy serves from an override is not called off")
+            var direct = route()
+            direct.originPort = 9000
+            assert(off(direct, [site("Shop", .stopped)]) == nil, "an origin on another port doesn't go through FrankenPHP")
             assert(off(route(), [site("Shop", .stopped)]) == "Shop", "a linked site that is off is named")
             assert(off(route(mode: .manual), [site("Shop", .stopped)]) == "Shop", "a manual route to the same domain is covered")
             assert(off(route(), [site("Shop", .running)]) == nil, "a site that is on is fine")
